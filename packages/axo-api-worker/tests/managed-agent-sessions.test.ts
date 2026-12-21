@@ -555,7 +555,8 @@ for (const path of ["/mcp", "/api/v1/account/hosts/axo_cloud/mcp"]) {
     assert.equal(page.currentSessionId, created.sessionId);
     assert.deepEqual(page.sessions.map(link => ({ id: link.id, role: link.role })), [{ id: created.sessionId, role: "current" }]);
     success(await call("sessions_read", { sessionId: page.currentSessionId }));
-    const attached = agentOf(await call("agents_create", { idempotencyKey: crypto.randomUUID(), harness: "pi", sessionId: page.currentSessionId }));
+    const attachment = { idempotencyKey: crypto.randomUUID(), harness: "pi", sessionId: page.currentSessionId };
+    const attached = agentOf(await call("agents_create", attachment));
     assert.equal(attached.id, created.id);
     assert.equal(attached.sessionId, created.sessionId);
     assert.equal(agentOf(await call("agents_get", { agentId: created.id })).sessionId, created.sessionId);
@@ -577,8 +578,12 @@ for (const path of ["/mcp", "/api/v1/account/hosts/axo_cloud/mcp"]) {
     expectError(await callTool(h, b, route, "agents_sessions", { agentId: own.id }), "unknownAgent");
     expectError(await callTool(h, b, route, "sessions_read", { sessionId: ownPage.currentSessionId }), "unknownSession");
     expectError(await callTool(h, b, route, "agents_get", { agentId: own.id }), "unknownAgent");
+    expectError(await call("agents_create", { ...attachment, sessionId: ownPage.currentSessionId }), "idempotencyConflict");
+    expectError(await call("agents_create", { idempotencyKey: attachment.idempotencyKey, harness: "pi" }), "idempotencyConflict");
+    assert.equal(agentOf(await call("agents_create", attachment)).sessionId, page.currentSessionId);
+    const deniedKey = crypto.randomUUID();
     expectError(await callTool(h, b, route, "agents_create", {
-      idempotencyKey: crypto.randomUUID(), harness: "pi", sessionId: ownPage.currentSessionId,
+      idempotencyKey: deniedKey, harness: "pi", sessionId: ownPage.currentSessionId,
     }), "unknownSession");
     expectError(await rpc<ToolResult>(h, b, route, "tools/call", { name: "agents_create", arguments: {
       idempotencyKey: ownKey, harness: "pi", ...(path === "/mcp" ? { workspace: "file://axo_cloud/tmp" } : {}),
@@ -588,6 +593,9 @@ for (const path of ["/mcp", "/api/v1/account/hosts/axo_cloud/mcp"]) {
     const otherOwn = agentOf(await callTool(h, b, route, "agents_create", { idempotencyKey: crypto.randomUUID(), harness: "pi",
       ...(path === "/mcp" ? { workspace: "file://axo_cloud/tmp" } : {}) }));
     assert.equal(pageOf(await callTool(h, b, route, "agents_sessions", { agentId: otherOwn.id })).currentSessionId, otherOwn.sessionId);
+    assert.equal(agentOf(await callTool(h, b, route, "agents_create", {
+      idempotencyKey: deniedKey, harness: "pi", sessionId: otherOwn.sessionId,
+    })).id, otherOwn.id, "denied attachment must not consume the key");
     expectError(await callTool(h, a, route, "agents_sessions", { agentId: otherOwn.id }), "unknownAgent");
     assert.deepEqual(success(await callTool(h, b, route, "agents_list")).agents?.map(agent => agent.id), [otherOwn.id]);
     assert.deepEqual(success(await callTool(h, a, route, "agents_list")).agents?.map(agent => agent.id), [own.id]);

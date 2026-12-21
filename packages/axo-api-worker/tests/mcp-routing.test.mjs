@@ -386,3 +386,37 @@ test("cloud replay cannot report success after the original model change failed 
   assert.match(replay.structuredContent.error.message, /confirm/);
   assert.equal(cloudRuntime.creation("create-child"), id);
 });
+
+test("cloud attachment replay binds the original session and rejects new-session mode", async () => {
+  const { create, cloudRuntime } = fleet({ cloud: true });
+  const a = await cloudRuntime.create("A");
+  const b = await cloudRuntime.create("B");
+  const args = { harness: "pi", sessionId: `alpha:${a.sessionId}` };
+  const first = await create(args);
+  assert.equal(first.structuredContent.created, false);
+  assert.equal(first.structuredContent.agent.sessionId, args.sessionId);
+  const conflict = await create({ ...args, sessionId: `alpha:${b.sessionId}` });
+  assert.equal(conflict.structuredContent.error?.code, "idempotencyConflict", JSON.stringify(conflict));
+  const omitted = await create({ harness: "pi" });
+  assert.equal(omitted.structuredContent.error?.code, "idempotencyConflict", JSON.stringify(omitted));
+  assert.equal(cloudRuntime.list().length, 2);
+  const retry = await create({ harness: "pi", sessionId: a.sessionId, workspace: "file://alpha" });
+  assert.equal(retry.structuredContent.created, false);
+  assert.equal(retry.structuredContent.agent.sessionId, args.sessionId);
+});
+
+test("a cloud creation key rejects changed model before lookup and cannot become an attachment", async () => {
+  const { create, cloudRuntime } = fleet({ cloud: true });
+  const args = { harness: "pi", model: "automodel" };
+  const first = await create(args);
+  assert.equal(first.structuredContent.created, true);
+  const id = first.structuredContent.agent.sessionId;
+  for (const changed of [{ model: "missing/model" }, {}, { sessionId: id }, { model: "automodel", name: "Changed" }]) {
+    const conflict = await create({ harness: "pi", ...changed });
+    assert.equal(conflict.structuredContent.error?.code, "idempotencyConflict", JSON.stringify(conflict));
+  }
+  const replay = await create(args);
+  assert.equal(replay.structuredContent.created, false);
+  assert.equal(replay.structuredContent.agent.sessionId, id);
+  assert.equal(cloudRuntime.list().length, 1);
+});

@@ -97,3 +97,20 @@ test("concurrent creates for one principal and key serialize across daemon await
   assert.equal(peak, 1);
   for (const result of results) assert.equal(data(result).agent.id, id);
 });
+
+test("cloud attachment identity survives the metadata TTL and a HostDO restart", async () => {
+  const sql = sqlStorage();
+  ManagedAgentMetadata.migrate(sql);
+  const open = () => new ManagedAgentMetadata(sql, () => [], () => {});
+  const attach = (sessionId?: string) => ({ ...input("agents_create", {
+    idempotencyKey: "durable-attach", harness: "pi", sessionId,
+  }), cloudCreate: true });
+  const forward = async () => response({ agent: { ...agent, sessionId: id }, created: false });
+  const first = open();
+  await first.call(attach(id), true, forward);
+  sql.exec("UPDATE managed_agent_creations SET created_at=0");
+  const restored = open();
+  const conflict = await restored.call(attach(), true, forward);
+  assert.equal(data(conflict).error?.code, "idempotencyConflict");
+  assert.equal(data(await restored.call(attach(id), true, forward)).agent.id, id);
+});
