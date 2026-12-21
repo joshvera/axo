@@ -21,7 +21,8 @@ pub const CAPABILITIES: Capabilities = Capabilities {
         follow_up: false,
         interrupt: false,
     },
-    stop: true,
+    // Only command IDs can be correlated until transcript entry IDs are available.
+    stop: false,
     resume_turn: false,
     models: false,
     thinking_levels: false,
@@ -227,7 +228,11 @@ async fn drive(
                             .and_then(|turn| turn.command.as_ref())
                             .is_some_and(|command| target.command_ids().contains(command)) =>
                     {
-                        Rejected(Idle)
+                        Rejected(if active.is_some() {
+                            RejectReason::Stale
+                        } else {
+                            Idle
+                        })
                     }
                     Action::Cancel | Action::Stop(_) => {
                         if let Some(turn) = active.as_mut() {

@@ -576,3 +576,40 @@ close()
         .expect("descendant retained a live lock after the link ended");
     }
 }
+
+#[tokio::test]
+async fn stop_rejects_stale_and_unmapped_records_and_only_accepts_current_command() {
+    use axo_protocol::commands::{CommandId, EntryId, StopTarget};
+    let (home, commands, mut events, task) = Fixture::start(DRAIN).await;
+    assert!(matches!(
+        timeout(WAIT, events.recv()).await.unwrap(),
+        Some(AgentEvent::Bound { .. })
+    ));
+    let command = CommandId::try_from(axo_protocol::new_uuid_v4().unwrap()).unwrap();
+    let stale = CommandId::try_from(axo_protocol::new_uuid_v4().unwrap()).unwrap();
+    let record = EntryId::try_from("old-record".to_owned()).unwrap();
+    commands
+        .send_message("work", None, Some(&command), &[], WAIT)
+        .await
+        .unwrap();
+    for target in [
+        StopTarget::new(Some(record.clone()), None, vec![]),
+        StopTarget::new(None, Some(record), vec![]),
+        StopTarget::new(None, None, vec![stale]),
+    ] {
+        assert_eq!(
+            commands.stop_turn(target.unwrap(), WAIT).await.unwrap(),
+            Rejected(RejectReason::Stale)
+        );
+    }
+    let target = StopTarget::new(None, None, vec![command]).unwrap();
+    assert_eq!(commands.stop_turn(target, WAIT).await.unwrap(), Accepted);
+    commands.shutdown(WAIT).await.unwrap();
+    timeout(WAIT, task).await.unwrap().unwrap();
+    assert!(home.0.join("drained").exists());
+    let caps = serde_json::to_value(CAPABILITIES).unwrap();
+    assert_eq!(
+        caps["stop"], false,
+        "entry-targeted stops need transcript mapping"
+    );
+}
