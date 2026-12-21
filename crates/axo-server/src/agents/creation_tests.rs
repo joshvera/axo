@@ -45,3 +45,48 @@ async fn session_cannot_configure_its_owned_child_by_attaching() {
     assert_eq!(result.unwrap_err().code, ErrorCode::UnknownAgent);
     assert!(f.listed(target).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simultaneous_retries_start_and_configure_once() {
+    let f = Fixture::with(Pi::Fake { turn_ms: 0 }).await;
+    let create = || service::create(&f.core, &Principal::Person, request(&f, None));
+    let (a, b) = tokio::join!(create(), create());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a["agent"]["id"], b["agent"]["id"]);
+    assert_ne!(a["created"], b["created"]);
+    assert_eq!(f.pi_log().matches("MODEL:").count(), 1);
+    assert_eq!(f.core.catalog.records().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn simultaneous_different_efforts_conflict_before_second_launch() {
+    let f = Fixture::with(Pi::Fake { turn_ms: 0 }).await;
+    let mut other = request(&f, None);
+    other.thinking_level = Some(ThinkingLevel::Low);
+    let (a, b) = tokio::join!(
+        service::create(&f.core, &Principal::Person, request(&f, None)),
+        service::create(&f.core, &Principal::Person, other)
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    assert_eq!(
+        a.err().or(b.err()).unwrap().code,
+        ErrorCode::IdempotencyConflict
+    );
+    assert_eq!(f.pi_log().matches("MODEL:").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn competing_attachment_keys_cannot_both_configure_one_session() {
+    let f = Fixture::with(Pi::Fake { turn_ms: 0 }).await;
+    let id = f.new_session().await.id;
+    f.wait_for_pi(id).await;
+    let mut other = request(&f, Some(id));
+    other.idempotency_key = "another-attach".into();
+    let (a, b) = tokio::join!(
+        service::create(&f.core, &Principal::Person, request(&f, Some(id))),
+        service::create(&f.core, &Principal::Person, other)
+    );
+    assert_ne!(a.is_ok(), b.is_ok(), "{a:?} {b:?}");
+    assert_eq!(a.err().or(b.err()).unwrap().code, ErrorCode::Unsupported);
+    assert_eq!(f.pi_log().matches("MODEL:").count(), 1);
+}

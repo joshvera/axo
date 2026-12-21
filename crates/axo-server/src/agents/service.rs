@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axo_agent::AgentKind;
@@ -455,6 +455,30 @@ async fn find_agent(core: &Arc<Core>, session_id: SessionId) -> Result<Agent, Ma
         .ok_or_else(|| ManagedError::new(ErrorCode::UnknownAgent, "No such agent."))
 }
 
+#[derive(Eq, Hash, PartialEq)]
+enum CreateLock {
+    Request(Principal, IdempotencyKey),
+    Attachment(SessionId),
+}
+
+/// Only overlapping requests share a lock. Never hold the map across an await.
+#[derive(Default)]
+pub(crate) struct CreateLocks(Mutex<HashMap<CreateLock, Weak<tokio::sync::Mutex<()>>>>);
+
+impl CreateLocks {
+    async fn acquire(&self, key: CreateLock) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = crate::core::lock(&self.0);
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            let slot = locks.entry(key).or_default();
+            let lock = slot.upgrade().unwrap_or_default();
+            *slot = Arc::downgrade(&lock);
+            lock
+        };
+        lock.lock_owned().await
+    }
+}
+
 async fn configure_created(
     core: &Core,
     record: &SessionRecord,
@@ -625,6 +649,12 @@ pub(crate) async fn create(
         fingerprint
     };
 
+    // Hold both reservations through owner persistence or failure cleanup.
+    // Always take the request first, then the target, including legacy calls.
+    let _request = core
+        .creates
+        .acquire(CreateLock::Request(principal.clone(), idem_key.clone()))
+        .await;
     // §7.1: Check existing (principal, idempotencyKey) before creating anything.
     let existing = {
         let principal = principal.clone();
@@ -674,6 +704,7 @@ pub(crate) async fn create(
         }
     }
 
+    let _attachment;
     let record = if let Some(raw_sid) = params.session_id.as_deref() {
         let target_sid = SessionId::parse(raw_sid).ok_or_else(|| {
             ManagedError::new(
@@ -681,6 +712,7 @@ pub(crate) async fn create(
                 format!("invalid sessionId: {raw_sid}"),
             )
         })?;
+        _attachment = core.creates.acquire(CreateLock::Attachment(target_sid)).await;
         if configured {
             crate::agents::protocols_service::check_session_access(core, principal, target_sid, true)
                 .await
