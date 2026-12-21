@@ -3,7 +3,11 @@ use super::Failure;
 #[path = "picker.rs"]
 mod picker;
 use axo_client::{Client, EventStream, LocalCatalog};
-use axo_protocol::{Availability, PaneRole, SessionId, SessionRecord, ShellId, ShellRecord, rpc};
+use axo_protocol::agent::AgentKind;
+use axo_protocol::{
+    Availability, Event, PaneRole, SessionId, SessionRecord, SessionStatus, ShellId, ShellRecord,
+    rpc,
+};
 use axo_pty::{attach, process::WindowSize};
 use clap::ArgMatches;
 use std::collections::VecDeque;
@@ -11,7 +15,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::signal::unix::{SignalKind, signal};
@@ -22,7 +28,7 @@ const INPUT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTHORIZE_NOTICE_AFTER: Duration = Duration::from_millis(750);
 const ENTER: &[u8] = b"\x1b[?1049h\x1b[H";
 const LEAVE: &[u8] =
-    b"\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[<u\x1b[0m\x1b[?25h\x1b[?1049l";
+    b"\x1b]7501;state=clear\x1b\\\x1b]9;4;0;0\x07\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[<u\x1b[0m\x1b[?25h\x1b[?1049l";
 
 enum Intent {
     Create(Option<rpc::SessionName>),
@@ -422,6 +428,14 @@ async fn attach_and_run(
     mut terminal: Terminal,
 ) -> Result<(), Failure> {
     let mut record = ready(path, record).await?;
+    if let Some(target) = codex_remote_target(path, &record) {
+        drop(terminal);
+        let error = exec_codex_remote(&target);
+        return Err(Failure::transport(format!(
+            "failed to exec codex --remote for Session {}: {error}",
+            record.id
+        )));
+    }
     loop {
         terminal.notice(&format!(
             "Axo Session {}\r\nDetach: Ctrl-] then d. Reattach: axo attach {}\r\n",
@@ -536,15 +550,51 @@ async fn attach_once(
             }
         }
     });
+    let (status_tx, mut status_rx) = mpsc::channel(8);
+    let initial_osc = osc_for_session(record);
+    let status_worker = {
+        let socket = path.to_path_buf();
+        let session = record.id;
+        let mut last = initial_osc.clone();
+        tokio::spawn(async move {
+            let Ok(mut events) = EventStream::open_checked(
+                &socket,
+                serde_json::json!({"includeTerminalOutput": false}),
+                verify_listener,
+            )
+            .await
+            else {
+                return;
+            };
+            while let Ok(batch) = events.next().await {
+                for event in batch.events() {
+                    if let Event::SessionSnapshot { session: updated } = event
+                        && updated.id == session
+                    {
+                        let osc = osc_for_session(updated);
+                        if osc != last {
+                            last = osc.clone();
+                            if status_tx.send(osc).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
     let result = bridge(
         terminal,
         master,
         control,
         prepared.replay(),
+        &initial_osc,
+        &mut status_rx,
         tx,
         &mut errors,
     )
     .await;
+    status_worker.abort();
     worker.abort(); // Geometry only; no agent lifecycle operation or input replay.
     result
 }
@@ -562,6 +612,8 @@ async fn bridge(
     master: std::os::fd::OwnedFd,
     control: std::os::unix::net::UnixStream,
     replay: &[u8],
+    initial_osc: &[u8],
+    status_updates: &mut mpsc::Receiver<Vec<u8>>,
     sizes: watch::Sender<WindowSize>,
     errors: &mut mpsc::Receiver<Failure>,
 ) -> Result<End, Failure> {
@@ -576,7 +628,11 @@ async fn bridge(
     let master = unsafe { AsyncFd::register(master) }.map_err(io::Error::from)?;
     let control = unsafe { AsyncFd::register(control) }.map_err(io::Error::from)?;
     let mut input = VecDeque::with_capacity(QUEUE_LIMIT);
-    let mut output: VecDeque<u8> = ENTER.iter().copied().collect();
+    let mut output: VecDeque<u8> = ENTER
+        .iter()
+        .chain(initial_osc.iter())
+        .copied()
+        .collect();
     let mut replay_at = 0;
     let mut stream_ended = false;
     let mut detaching = false;
@@ -617,6 +673,9 @@ async fn bridge(
             },
             _ = winch.recv() => { sizes.send_replace(terminal.size()?); },
             Some(error) = errors.recv() => return Err(error),
+            Some(osc) = status_updates.recv(), if !detaching && output.len() < QUEUE_LIMIT => {
+                output.extend(osc);
+            },
             ready = tty.readable(), if !detaching && input.len() + scratch.len() + 1 <= QUEUE_LIMIT => {
                 let mut ready = ready?;
                 match ready.try_io(|fd| read(fd.get_ref().as_raw_fd(), &mut scratch)) {
@@ -823,6 +882,177 @@ impl Drop for Terminal {
     }
 }
 
+struct CodexRemoteTarget {
+    executable: PathBuf,
+    socket: PathBuf,
+    thread_id: String,
+    folder: PathBuf,
+    session_id: SessionId,
+    pane_id: Option<String>,
+}
+
+fn codex_remote_target(_ipc_socket: &Path, record: &SessionRecord) -> Option<CodexRemoteTarget> {
+    if record.agent != AgentKind::Codex {
+        return None;
+    }
+    if std::env::var_os("AXO_ATTACH_PROXY").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let pane = record
+        .shells
+        .iter()
+        .find(|shell| shell.role == PaneRole::Pi)?;
+    let server_dir = pane.attach_socket_path.parent()?;
+    let socket = find_codex_socket(server_dir, record.id)?;
+    let thread_id = read_codex_thread_id(&server_dir.join("axo.db"), record.id)?;
+    let executable = find_codex_executable()?;
+    let pane_id = pane.pane_id.clone();
+    Some(CodexRemoteTarget {
+        executable,
+        socket,
+        thread_id,
+        folder: record.folder.clone(),
+        session_id: record.id,
+        pane_id,
+    })
+}
+
+fn find_codex_socket(server_dir: &Path, session_id: SessionId) -> Option<PathBuf> {
+    let primary = server_dir
+        .join("pi-sessions")
+        .join(format!("{session_id}.codex.sock"));
+    if std::fs::symlink_metadata(&primary).is_ok() {
+        return Some(primary);
+    }
+    let fallback = PathBuf::from(format!("/tmp/axo-codex-{session_id}.sock"));
+    if std::fs::symlink_metadata(&fallback).is_ok() {
+        return Some(fallback);
+    }
+    None
+}
+
+fn read_codex_thread_id(db_path: &Path, session_id: SessionId) -> Option<String> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags).ok()?;
+    let thread_id: Option<String> = conn
+        .query_row(
+            "SELECT agent_conversation FROM sessions WHERE id = ?1 AND agent = 'codex'",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )
+        .ok()?;
+    thread_id.filter(|id| !id.trim().is_empty())
+}
+
+fn find_codex_executable() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("AXO_CODEX_EXECUTABLE") {
+        let path = PathBuf::from(explicit);
+        if is_executable(&path) {
+            return Some(path);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("codex");
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [
+            ".local/bin/codex",
+            ".bun/bin/codex",
+            ".npm-global/bin/codex",
+            ".cargo/bin/codex",
+        ] {
+            let candidate = home.join(rel);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for system in ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"] {
+        let candidate = PathBuf::from(system);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn exec_codex_remote(target: &CodexRemoteTarget) -> io::Error {
+    let mut command = Command::new(&target.executable);
+    command
+        .arg("--remote")
+        .arg(format!("unix://{}", target.socket.display()))
+        .arg("resume")
+        .arg(&target.thread_id)
+        .current_dir(&target.folder)
+        .env("AXO_SESSION_ID", target.session_id.to_string());
+    if let Some(pane_id) = &target.pane_id {
+        command.env("AXO_PANE_ID", pane_id);
+    }
+    command.exec()
+}
+
+fn osc_for_session(record: &SessionRecord) -> Vec<u8> {
+    let raw_label = record
+        .manual_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&record.name);
+    let label: String = raw_label
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let base = match record.agent {
+        AgentKind::Pi => format!("π - {label}"),
+        AgentKind::Codex => format!("codex · {label}"),
+        AgentKind::OpenCode => format!("opencode · {label}"),
+        AgentKind::ClaudeCode => format!("claude · {label}"),
+    };
+    let title = match record
+        .emoji
+        .as_deref()
+        .map(|e| e.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|e| !e.is_empty())
+    {
+        Some(emoji) => format!("{emoji} {base}"),
+        None => base,
+    };
+    let app = match record.agent {
+        AgentKind::Pi => "pi",
+        AgentKind::Codex => "codex",
+        AgentKind::OpenCode => "opencode",
+        AgentKind::ClaudeCode => "claude",
+    };
+    let program_status = match record.status {
+        SessionStatus::Starting | SessionStatus::Working => {
+            format!("\x1b]7501;state=working:app={app}\x1b\\")
+        }
+        SessionStatus::NeedsAttention => {
+            format!("\x1b]7501;state=blocked:app={app}:kind=question\x1b\\")
+        }
+        SessionStatus::Unavailable => format!("\x1b]7501;state=error:app={app}\x1b\\"),
+        SessionStatus::Ready => format!("\x1b]7501;state=idle:app={app}\x1b\\"),
+    };
+    let progress = match record.status {
+        SessionStatus::Starting | SessionStatus::Working => "\x1b]9;4;3;0\x07",
+        SessionStatus::NeedsAttention => "\x1b]9;4;4;100\x07",
+        SessionStatus::Unavailable => "\x1b]9;4;2;100\x07",
+        SessionStatus::Ready => "\x1b]9;4;0;0\x07",
+    };
+    format!("\x1b]0;{title}\x07{progress}{program_status}").into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,5 +1067,45 @@ mod tests {
             b"a\x03\xff\x1dx\x1dz"
         );
         assert!(escape.feed(b"\x1dd", &mut bytes));
+    }
+
+    #[test]
+    fn osc_for_session_encodes_agent_title_and_progress_state() {
+        let mut record = SessionRecord {
+            id: SessionId::parse("358f02aa-fb1b-4717-973b-967583ca7df6").unwrap(),
+            pi_session_file: None,
+            pi_session_id: None,
+            name: "Session 1".into(),
+            manual_name: Some("mq-opt\x07\x1b".into()),
+            emoji: None,
+            last_message_at: None,
+            created_at: 0,
+            status: SessionStatus::Working,
+            folder: PathBuf::from("/tmp"),
+            shells: vec![],
+            layout: None,
+            pi: None,
+            agent: AgentKind::Pi,
+        };
+        assert_eq!(
+            String::from_utf8(osc_for_session(&record)).unwrap(),
+            "\x1b]0;π - mq-opt\x07\x1b]9;4;3;0\x07\x1b]7501;state=working:app=pi\x1b\\"
+        );
+        record.status = SessionStatus::Ready;
+        record.agent = AgentKind::Codex;
+        assert_eq!(
+            String::from_utf8(osc_for_session(&record)).unwrap(),
+            "\x1b]0;codex · mq-opt\x07\x1b]9;4;0;0\x07\x1b]7501;state=idle:app=codex\x1b\\"
+        );
+        record.status = SessionStatus::NeedsAttention;
+        assert_eq!(
+            String::from_utf8(osc_for_session(&record)).unwrap(),
+            "\x1b]0;codex · mq-opt\x07\x1b]9;4;4;100\x07\x1b]7501;state=blocked:app=codex:kind=question\x1b\\"
+        );
+        record.status = SessionStatus::Unavailable;
+        assert_eq!(
+            String::from_utf8(osc_for_session(&record)).unwrap(),
+            "\x1b]0;codex · mq-opt\x07\x1b]9;4;2;100\x07\x1b]7501;state=error:app=codex\x1b\\"
+        );
     }
 }
