@@ -8,6 +8,7 @@ final class AxoCompanion {
   let sessions: SessionsModel
   let remoteAccess: RemoteAccessModel
   let askAxoController: AskAxoController
+  let rexLayoutSync: RexLayoutSync
   private let catalogSync: TerminalCatalogSync?
   private var observations: [ObservationLoop] = []
 
@@ -22,6 +23,9 @@ final class AxoCompanion {
   ) {
     self.sessions = sessions
     self.askAxoController = askAxoController ?? AskAxoController()
+    let rexLayoutSync = RexLayoutSync(sessions: sessions)
+    self.rexLayoutSync = rexLayoutSync
+    sessions.rexLayoutSync = rexLayoutSync
     let remoteAccess = RemoteAccessModel(client: sessions.settingsClient)
     self.remoteAccess = remoteAccess
     catalogSync = sessions.catalogClient.map {
@@ -32,13 +36,18 @@ final class AxoCompanion {
     QuickOpen.shared.install(sessions: sessions)
     SpotlightSessions.sessions = sessions
     observations = [
-      ObservationLoop.observe({ sessions.sessions }) { SpotlightSessions.shared.update($0) },
+      ObservationLoop.observe({ sessions.sessions }) { [weak self] list in
+        SpotlightSessions.shared.update(list)
+        self?.rexLayoutSync.syncSessionNames(list)
+      },
       ObservationLoop.observe(daemonIsRunning) { [weak self] connected in
         guard let self else { return }
         if connected {
           self.catalogSync?.start()
+          self.rexLayoutSync.start()
         } else {
           self.catalogSync?.stop()
+          self.rexLayoutSync.stop()
           self.remoteAccess.reset()
         }
       }

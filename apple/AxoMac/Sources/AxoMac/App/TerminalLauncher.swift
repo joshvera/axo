@@ -21,13 +21,37 @@ enum TerminalLauncher {
     let stderr: Data
   }
 
+  /// Remembered Rex session where a given Axo Session last lived.
+  struct RexSessionPreference: Codable, Equatable, Sendable {
+    let sessionID: String
+    let label: String?
+  }
+
+  /// Live location of a Rex block on the local Rex server.
+  struct RexBlockLocation: Equatable, Sendable {
+    let sessionID: String
+    let windowID: String?
+    let blockID: String
+  }
+
+  /// Result of launching a new Rex window/session.
+  struct RexLaunchOutcome: Equatable, Sendable {
+    let sessionID: String
+    let sessionLabel: String?
+    let windowID: String?
+    let blockID: String?
+  }
+
   /// Runs `arguments` (first element `axo`, replaced by the bundled CLI) in a new window of the
-  /// `Axo` Rex session working in `folder`, then selects it in Rex. Returns the reason it could
-  /// not, worded for the person.
+  /// remembered Rex session (or the default `Axo` Rex session) working in `folder`, then selects
+  /// it in Rex. Returns the reason it could not, worded for the person.
   static func run(
     _ arguments: [String],
     in folder: URL,
-    windowLabel: String? = nil
+    windowLabel: String? = nil,
+    sessionID: String? = nil,
+    preferredSession: RexSessionPreference? = nil,
+    onLaunched: (@MainActor (RexLaunchOutcome) -> Void)? = nil
   ) async -> Error? {
     guard let rexApp = await MainActor.run(body: {
       NSWorkspace.shared.urlForApplication(withBundleIdentifier: rexBundleID)
@@ -44,32 +68,56 @@ enum TerminalLauncher {
 
     let command = [axo.path] + arguments.dropFirst()
     let cleanWindowLabel = sanitizeLabel(windowLabel)
+    let env: [String: String] = sessionID.map { ["AXO_SESSION_ID": $0] } ?? [:]
 
     do {
-      let existingSessionID = try await findAxoSessionID(rexCLI: rexCLI)
+      let resolvedSession = try await resolveTargetSession(
+        rexCLI: rexCLI, preferred: preferredSession)
       let target: RexTarget
-      if let sessionID = existingSessionID {
+      let outcome: RexLaunchOutcome
+      if let resolved = resolvedSession {
         let rexArgs = windowNewArguments(
-          sessionID: sessionID, folder: folder, windowLabel: cleanWindowLabel, command: command)
+          sessionID: resolved.sessionID,
+          folder: folder,
+          windowLabel: cleanWindowLabel,
+          environment: env,
+          command: command)
         let result = try await runProcess(rexCLI, arguments: rexArgs)
         guard result.exitCode == 0 else {
           return LaunchError(message: errorMessage("Rex could not open a new tab", from: result))
         }
         let created = try? JSONDecoder().decode(WindowNewResponse.self, from: result.stdout)
-        target = RexTarget(sessionID: sessionID, windowID: created?.windowID)
+        target = RexTarget(sessionID: resolved.sessionID, windowID: created?.windowID)
+        outcome = RexLaunchOutcome(
+          sessionID: resolved.sessionID,
+          sessionLabel: resolved.label,
+          windowID: created?.windowID,
+          blockID: created?.blockIDs?.first)
       } else {
         let rexArgs = sessionNewArguments(
-          folder: folder, windowLabel: cleanWindowLabel, command: command)
+          folder: folder,
+          windowLabel: cleanWindowLabel,
+          environment: env,
+          command: command)
         let result = try await runProcess(rexCLI, arguments: rexArgs)
         guard result.exitCode == 0 else {
           return LaunchError(
             message: errorMessage("Rex could not create the Axo session", from: result))
         }
         let created = try JSONDecoder().decode(SessionNewResponse.self, from: result.stdout)
+        let initialWindow = created.initialWindows?.first
         target = RexTarget(
-          sessionID: created.sessionID, windowID: created.initialWindows?.first?.windowID)
+          sessionID: created.sessionID, windowID: initialWindow?.windowID)
+        outcome = RexLaunchOutcome(
+          sessionID: created.sessionID,
+          sessionLabel: axoSessionLabel,
+          windowID: initialWindow?.windowID,
+          blockID: initialWindow?.blockIDs?.first)
       }
 
+      if let onLaunched {
+        await onLaunched(outcome)
+      }
       await showInRex(target, rexApp: rexApp, rexCLI: rexCLI)
       return nil
     } catch {
@@ -80,26 +128,73 @@ enum TerminalLauncher {
   /// Focuses a specific Rex block (`REX_BLOCK`) inside its session and brings Rex to the front.
   /// Returns true when the block exists on the local Rex server and was focused.
   static func focusRexBlock(_ blockID: String) async -> Bool {
+    await focusRexBlockLocation(blockID) != nil
+  }
+
+  /// Focuses a specific Rex block (`REX_BLOCK`) and returns its live `(sessionID, windowID, blockID)`.
+  static func focusRexBlockLocation(_ blockID: String) async -> RexBlockLocation? {
     guard let rexApp = await MainActor.run(body: {
       NSWorkspace.shared.urlForApplication(withBundleIdentifier: rexBundleID)
     }),
       let rexCLI = rexCLI(in: rexApp)
-    else { return false }
+    else { return nil }
 
+    guard let location = await inspectRexBlock(blockID, rexCLI: rexCLI) else { return nil }
+
+    _ = try? await runProcess(
+      rexCLI, arguments: ["focus", "-s", location.sessionID, blockID])
+    await showInRex(
+      RexTarget(sessionID: location.sessionID, windowID: location.windowID),
+      rexApp: rexApp,
+      rexCLI: rexCLI)
+    return location
+  }
+
+  /// Inspects a Rex block on the local Rex server without changing focus.
+  static func inspectRexBlock(_ blockID: String) async -> RexBlockLocation? {
+    guard let rexCLI = await installedRexCLI() else { return nil }
+    return await inspectRexBlock(blockID, rexCLI: rexCLI)
+  }
+
+  /// Lists all sessions currently on the local Rex server.
+  static func listRexSessions() async -> [SessionListResponse.Session] {
+    guard let rexCLI = await installedRexCLI(),
+      let result = try? await runProcess(rexCLI, arguments: ["session", "ls", "--json"]),
+      result.exitCode == 0,
+      let list = try? JSONDecoder().decode(SessionListResponse.self, from: result.stdout)
+    else { return [] }
+    return list.sessions
+  }
+
+  /// Renames a Rex window (`rex window rename -s <sessionID> <windowID> <label>`).
+  @discardableResult
+  static func renameRexWindow(sessionID: String, windowID: String, label: String) async -> Bool {
+    guard let clean = sanitizeLabel(label),
+      let rexCLI = await installedRexCLI(),
+      let result = try? await runProcess(
+        rexCLI, arguments: ["window", "rename", "-s", sessionID, windowID, clean])
+    else { return false }
+    return result.exitCode == 0
+  }
+
+  /// Returns the path to the bundled `rex` CLI inside `Rex.app`, if installed.
+  static func installedRexCLI() async -> URL? {
+    guard let rexApp = await MainActor.run(body: {
+      NSWorkspace.shared.urlForApplication(withBundleIdentifier: rexBundleID)
+    }) else { return nil }
+    return rexCLI(in: rexApp)
+  }
+
+  private static func inspectRexBlock(_ blockID: String, rexCLI: URL) async -> RexBlockLocation? {
     guard
       let inspectResult = try? await runProcess(
         rexCLI, arguments: ["block", "inspect", "-s", blockID, blockID, "--json"]),
       inspectResult.exitCode == 0,
-      let inspected = try? JSONDecoder().decode(BlockInspectResponse.self, from: inspectResult.stdout)
-    else { return false }
-
-    _ = try? await runProcess(
-      rexCLI, arguments: ["focus", "-s", inspected.sessionID, blockID])
-    await showInRex(
-      RexTarget(sessionID: inspected.sessionID, windowID: inspected.block.windowID),
-      rexApp: rexApp,
-      rexCLI: rexCLI)
-    return true
+      let inspected = try? JSONDecoder().decode(
+        BlockInspectResponse.self, from: inspectResult.stdout)
+    else { return nil }
+    return RexBlockLocation(
+      sessionID: inspected.sessionID, windowID: inspected.block.windowID, blockID: blockID)
   }
 
   static func bundledCLI() -> URL? {
@@ -135,8 +230,10 @@ enum TerminalLauncher {
   struct SessionNewResponse: Decodable {
     struct InitialWindow: Decodable {
       let windowID: String?
+      let blockIDs: [String]?
       enum CodingKeys: String, CodingKey {
         case windowID = "window_id"
+        case blockIDs = "block_ids"
       }
     }
     let sessionID: String
@@ -149,8 +246,10 @@ enum TerminalLauncher {
 
   struct WindowNewResponse: Decodable {
     let windowID: String?
+    let blockIDs: [String]?
     enum CodingKeys: String, CodingKey {
       case windowID = "window_id"
+      case blockIDs = "block_ids"
     }
   }
 
@@ -200,6 +299,7 @@ enum TerminalLauncher {
     sessionID: String,
     folder: URL,
     windowLabel: String?,
+    environment: [String: String] = [:],
     command: [String]
   ) -> [String] {
     var args = [
@@ -209,6 +309,11 @@ enum TerminalLauncher {
       "--shell=none",
       "--json",
     ]
+    for key in environment.keys.sorted() {
+      if let value = environment[key] {
+        args.append(contentsOf: ["--env", "\(key)=\(value)"])
+      }
+    }
     if let windowLabel {
       args.append(windowLabel)
     }
@@ -220,6 +325,7 @@ enum TerminalLauncher {
   static func sessionNewArguments(
     folder: URL,
     windowLabel: String?,
+    environment: [String: String] = [:],
     command: [String]
   ) -> [String] {
     var args = [
@@ -228,6 +334,11 @@ enum TerminalLauncher {
       "--shell=none",
       "--json",
     ]
+    for key in environment.keys.sorted() {
+      if let value = environment[key] {
+        args.append(contentsOf: ["--env", "\(key)=\(value)"])
+      }
+    }
     if let windowLabel {
       args.append(contentsOf: ["--window", windowLabel])
     }
@@ -245,10 +356,31 @@ enum TerminalLauncher {
   }
 
   static func findAxoSessionID(in data: Data) -> String? {
+    resolveTargetSession(in: data, preferred: nil)?.sessionID
+  }
+
+  /// Resolves which Rex session a newly launched Axo tab should open in:
+  /// 1. Exact match on `preferred.sessionID`,
+  /// 2. Label match on `preferred.label` (in case the Rex session was recreated with the same name),
+  /// 3. Fallback to the default `"Axo"` session.
+  static func resolveTargetSession(
+    in data: Data,
+    preferred: RexSessionPreference?
+  ) -> SessionListResponse.Session? {
     guard let list = try? JSONDecoder().decode(SessionListResponse.self, from: data) else {
       return nil
     }
-    return list.sessions.first { $0.label == axoSessionLabel }?.sessionID
+    if let preferred {
+      if let exact = list.sessions.first(where: { $0.sessionID == preferred.sessionID }) {
+        return exact
+      }
+      if let label = preferred.label, !label.isEmpty,
+        let byLabel = list.sessions.first(where: { $0.label == label })
+      {
+        return byLabel
+      }
+    }
+    return list.sessions.first { $0.label == axoSessionLabel }
   }
 
   static func macAppClientID(in data: Data) -> String? {
@@ -263,10 +395,13 @@ enum TerminalLauncher {
 
   // MARK: - Rex process & app control
 
-  private static func findAxoSessionID(rexCLI: URL) async throws -> String? {
+  private static func resolveTargetSession(
+    rexCLI: URL,
+    preferred: RexSessionPreference?
+  ) async throws -> SessionListResponse.Session? {
     let result = try await runProcess(rexCLI, arguments: ["session", "ls", "--json"])
     guard result.exitCode == 0 else { return nil }
-    return findAxoSessionID(in: result.stdout)
+    return resolveTargetSession(in: result.stdout, preferred: preferred)
   }
 
   private static func showInRex(_ target: RexTarget, rexApp: URL, rexCLI: URL) async {

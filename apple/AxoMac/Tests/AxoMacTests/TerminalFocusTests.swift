@@ -95,6 +95,92 @@ final class TerminalFocusTests: XCTestCase {
     XCTAssertEqual(TerminalLauncher.sanitizeLabel("  my session "), "my session")
   }
 
+  func testParsesAxoSessionIDFromEnvAndArguments() {
+    // 1. Env var takes precedence
+    var envBuf = Data()
+    var argc: Int32 = 2
+    withUnsafeBytes(of: &argc) { envBuf.append(contentsOf: $0) }
+    envBuf.append(contentsOf: "/usr/bin/axo\0\0\0".utf8)
+    envBuf.append(contentsOf: "axo\0attach\0".utf8)
+    envBuf.append(contentsOf: "AXO_SESSION_ID=sid-from-env\0REX_BLOCK=block:1\0\0".utf8)
+    XCTAssertEqual(TerminalFocus.parseAxoSessionID(fromProcArgs2: envBuf), "sid-from-env")
+
+    // 2. Fallback to `axo attach <uuid>` argv
+    var axoBuf = Data()
+    var axoArgc: Int32 = 3
+    withUnsafeBytes(of: &axoArgc) { axoBuf.append(contentsOf: $0) }
+    axoBuf.append(contentsOf: "/Applications/Axo.app/Contents/Helpers/axo\0\0".utf8)
+    axoBuf.append(
+      contentsOf:
+        "/Applications/Axo.app/Contents/Helpers/axo\0attach\05a42d9a4-92b0-4442-b397-881451703002\0"
+        .utf8)
+    axoBuf.append(contentsOf: "REX_BLOCK=block:2\0\0".utf8)
+    XCTAssertEqual(
+      TerminalFocus.parseAxoSessionID(fromProcArgs2: axoBuf),
+      "5a42d9a4-92b0-4442-b397-881451703002")
+
+    // 3. Fallback to `codex --remote unix://.../pi-sessions/<uuid>.codex.sock`
+    XCTAssertEqual(
+      TerminalFocus.parseAxoSessionID(fromArguments: [
+        "/opt/bin/codex", "--remote",
+        "unix:///Users/vera/.axo/server/pi-sessions/6e6d9aca-b35a-4fd6-ac02-ed04b974c264.codex.sock",
+        "resume", "01a28bfd",
+      ]),
+      "6e6d9aca-b35a-4fd6-ac02-ed04b974c264")
+  }
+
+  func testRexLauncherResolvesPreferredSessionBeforeAxoFallback() {
+    let sessionsJSON = Data(
+      """
+      {
+        "sessions": [
+          { "session_id": "session:ctrl", "label": "vrai-control" },
+          { "session_id": "session:axo-1", "label": "Axo" }
+        ]
+      }
+      """.utf8)
+
+    // Exact session ID match
+    XCTAssertEqual(
+      TerminalLauncher.resolveTargetSession(
+        in: sessionsJSON,
+        preferred: .init(sessionID: "session:ctrl", label: "vrai-control"))?.sessionID,
+      "session:ctrl")
+
+    // Label match when session was recreated with a new ID
+    XCTAssertEqual(
+      TerminalLauncher.resolveTargetSession(
+        in: sessionsJSON,
+        preferred: .init(sessionID: "session:old-dead-id", label: "vrai-control"))?.sessionID,
+      "session:ctrl")
+
+    // Fallback to Axo when remembered session no longer exists
+    XCTAssertEqual(
+      TerminalLauncher.resolveTargetSession(
+        in: sessionsJSON,
+        preferred: .init(sessionID: "session:gone", label: "gone"))?.sessionID,
+      "session:axo-1")
+
+    // Environment flag passed through when provided
+    let args = TerminalLauncher.windowNewArguments(
+      sessionID: "session:ctrl",
+      folder: URL(fileURLWithPath: "/tmp"),
+      windowLabel: "vrai-coordinator",
+      environment: ["AXO_SESSION_ID": "sid-1"],
+      command: ["/bin/axo", "attach", "sid-1"])
+    XCTAssertEqual(
+      args,
+      [
+        "window", "new",
+        "-s", "session:ctrl",
+        "-c", "/tmp",
+        "--shell=none", "--json",
+        "--env", "AXO_SESSION_ID=sid-1",
+        "vrai-coordinator",
+        "--", "/bin/axo", "attach", "sid-1",
+      ])
+  }
+
   func testRexLauncherParsesSessionsAndMacAppClient() {
     let sessionsJSON = Data(
       """
