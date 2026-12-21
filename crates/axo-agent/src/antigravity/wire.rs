@@ -32,6 +32,52 @@ pub fn response(mut frame: Value, id: u64) -> io::Result<Value> {
     Ok(frame["result"].take())
 }
 
+// Never publish raw account metadata, upgrade URLs, or provider-supplied
+// names. Only exact known pairs map to static labels.
+pub struct Entitlement {
+    pub tier: &'static str,
+    pub eligible: bool,
+    pub account_present: bool,
+    pub helium_medium: bool,
+}
+
+impl Entitlement {
+    fn from_session(result: &Value) -> Self {
+        let meta = &result["_meta"]["antigravity"];
+        let tier = &meta["tier"];
+        let (tier, eligible) = match (tier["id"].as_str(), tier["name"].as_str()) {
+            (Some("g1-ultra-tier"), Some("Google AI Ultra")) => ("g1-ultra-tier", true),
+            (Some("ws-gemini-teams-premium-tier"), Some("Gemini Teams Premium")) => {
+                ("ws-gemini-teams-premium-tier", false)
+            }
+            _ => ("unknown", false),
+        };
+        let account_present = [
+            "account",
+            "email",
+            "accountId",
+            "accountEmail",
+            "user",
+            "userEmail",
+        ]
+        .iter()
+        .any(|key| !meta[*key].is_null() || !result[*key].is_null());
+        let helium_medium = result["models"]["availableModels"]
+            .as_array()
+            .is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|item| item["modelId"] == "gemini-helium-medium")
+            });
+        Self {
+            tier,
+            eligible,
+            account_present,
+            helium_medium,
+        }
+    }
+}
+
 pub struct Connection {
     group: ProcessGroup,
     child: Child,
@@ -237,7 +283,7 @@ impl Connection {
         Ok(result["agentCapabilities"].take())
     }
 
-    pub async fn new_session(&mut self, cwd: &Path) -> io::Result<String> {
+    pub async fn new_session(&mut self, cwd: &Path) -> io::Result<(String, Entitlement)> {
         let result = self
             .request(
                 2,
@@ -246,11 +292,12 @@ impl Connection {
             )
             .await?;
         self.options = result["configOptions"].clone();
-        result["sessionId"]
+        let session = result["sessionId"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
-            .ok_or_else(invalid)
+            .ok_or_else(invalid)?;
+        Ok((session, Entitlement::from_session(&result)))
     }
 
     fn option(&self, key: &str) -> Option<&Value> {

@@ -114,7 +114,7 @@ impl Installed {
         let mut connection = Connection::spawn(self, &cwd)?;
         let outcome = async {
             let capabilities = connection.initialize(self.version).await?;
-            let session = connection.new_session(&cwd).await?;
+            let (session, plan) = connection.new_session(&cwd).await?;
             let bound = report(AgentEvent::Bound {
                 agent_session_id: session.clone(),
             });
@@ -130,7 +130,22 @@ impl Installed {
                     data: event.data,
                 })
             };
-            let failure = if bound {
+            let reported = bound
+                && publish(events::emit(
+                    "antigravity.entitlement",
+                    json!({
+                        "tier": plan.tier,
+                        "eligible": plan.eligible,
+                        "accountPresent": plan.account_present,
+                        "heliumMedium": plan.helium_medium
+                    }),
+                ));
+            let failure = if !plan.eligible {
+                Some(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "agy session does not confirm Google AI Ultra",
+                ))
+            } else if reported {
                 drive(&mut connection, &session, requests, &mut publish).await?
             } else {
                 None

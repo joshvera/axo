@@ -51,6 +51,9 @@ def read():
     assert frame.pop("jsonrpc") == "2.0"
     return frame
 def send(**fields):
+    result=fields.get("result",dict())
+    if "sessionId" in result and "_meta" not in result:
+        result["_meta"]=dict(antigravity=dict(tier=dict(id="g1-ultra-tier",name="Google AI Ultra")))
     print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
 def prompt(text):
     frame = read()
@@ -131,6 +134,18 @@ close()
             .unwrap(),
         Accepted
     );
+    let Some(AgentEvent::Event {
+        name,
+        data,
+        sequence: 1,
+        ..
+    }) = events.recv().await
+    else {
+        panic!("missing entitlement")
+    };
+    assert_eq!(name, "antigravity.entitlement");
+    assert_eq!(data["tier"], "g1-ultra-tier");
+    assert_eq!(data["eligible"], true);
     let mut sequence = 0;
     for expected in [
         "agent.start",
@@ -158,7 +173,7 @@ close()
             panic!("{event:?}")
         };
         sequence += 1;
-        assert_eq!(n, sequence);
+        assert_eq!(n, sequence + 1);
         assert_eq!(name, expected);
         assert_eq!(agent_session_id, "s");
         match sequence {
@@ -250,6 +265,7 @@ chunk("partial")
     assert_eq!(
         names,
         [
+            "antigravity.entitlement",
             "agent.start",
             "message.start",
             "message.end",
@@ -318,6 +334,9 @@ close()
             .unwrap(),
         Accepted
     );
+    assert!(
+        matches!(events.recv().await, Some(AgentEvent::Event{name,..}) if name=="antigravity.entitlement")
+    );
     let Some(AgentEvent::Event { name, data, .. }) = timeout(WAIT, events.recv()).await.unwrap()
     else {
         panic!("missing model confirmation")
@@ -356,6 +375,9 @@ assert sys.stdin.read()==""
     );
     timeout(WAIT, task).await.unwrap().unwrap();
     assert!(
+        matches!(events.recv().await, Some(AgentEvent::Event{name,..}) if name=="antigravity.entitlement")
+    );
+    assert!(
         matches!(events.recv().await,Some(AgentEvent::LinkFailed{reason}) if reason.contains("did not confirm"))
     );
     assert!(events.recv().await.is_none());
@@ -389,6 +411,9 @@ async fn installed_helium_selection() {
             .await
             .unwrap(),
         Accepted
+    );
+    assert!(
+        matches!(events.recv().await, Some(AgentEvent::Event{name,..}) if name=="antigravity.entitlement")
     );
     let Some(AgentEvent::Event { name, data, .. }) = timeout(WAIT, events.recv()).await.unwrap()
     else {
@@ -769,5 +794,47 @@ if not {during}:
         if !during {
             assert!(home.0.join("cancelled").exists());
         }
+    }
+}
+
+#[tokio::test]
+async fn missing_managed_or_contradictory_entitlement_blocks_generation_without_pii() {
+    for tier in [
+        "None",
+        "dict(id='ws-gemini-teams-premium-tier',name='Gemini Teams Premium')",
+        "dict(id='ws-gemini-teams-premium-tier',name='Google AI Ultra')",
+    ] {
+        let script = format!(
+            r#"
+meta=dict(antigravity=dict(tier={tier},account=dict(email="sensitive@example.invalid")))
+send(id=new["id"],result=dict(sessionId="s",_meta=meta))
+msg=read()
+if msg["method"]=="session/prompt":open("sent","w").close()
+elif msg["method"]=="session/close":send(id=msg["id"],result=dict())
+"#
+        );
+        let (home, commands, mut events, task) = Fixture::start(&script).await;
+        let result = commands
+            .send_message("forbidden", None, None, &[], WAIT)
+            .await;
+        drop(commands);
+        timeout(WAIT, task).await.unwrap().unwrap();
+        assert!(
+            !home.0.join("sent").exists(),
+            "sent a prompt with tier {tier}"
+        );
+        assert_ne!(result.ok(), Some(Accepted));
+        let mut evidence = false;
+        while let Some(event) = events.recv().await {
+            assert!(!format!("{event:?}").contains("sensitive"));
+            if let AgentEvent::Event { name, data, .. } = event
+                && name == "antigravity.entitlement"
+            {
+                assert_eq!(data["accountPresent"], true);
+                assert_eq!(data["eligible"], false);
+                evidence = true;
+            }
+        }
+        assert!(evidence);
     }
 }
