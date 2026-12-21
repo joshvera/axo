@@ -349,19 +349,19 @@ test("agents_create({ projectId }) validates project before creation, strips pro
   const archivedId = PROJECT_TOOLS.projects_create.output.parse(archived.data).project.id;
   await callTool(h, owner.headers, "projects_update", { projectId: archivedId, archived: true });
 
-  // Track every `axo.remote.mcp` frame reaching the fake daemon.
+  // Count create calls independently of capability probes.
   const receivedFrames: Array<Record<string, unknown>> = [];
   let newSessionId = crypto.randomUUID();
   let isNew = true;
   daemon.answer("axo.remote.mcp", (rawParams) => {
     const params = rawParams as { frame: Record<string, unknown> };
     const frame = params.frame;
-    receivedFrames.push(frame);
     if (frame.method === "tools/list") return { response: { jsonrpc: "2.0", id: frame.id, result: {
       tools: [{ name: "agents_create", inputSchema: { type: "object", properties: { sessionId: { type: "string" } } } }],
     } } };
     const toolParams = frame.params as { name?: string; arguments?: Record<string, unknown> } | undefined;
     if (frame.method === "tools/call" && toolParams?.name === "agents_create") {
+      receivedFrames.push(frame);
       const agent = {
         id: newSessionId,
         sessionId: newSessionId,

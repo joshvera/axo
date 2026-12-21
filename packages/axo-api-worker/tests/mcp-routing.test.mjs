@@ -9,7 +9,7 @@ import { callAccountTool, serveAccountManagedAgentsMcp, serveHostManagedAgentsMc
 const accountId = "00000000-0000-4000-8000-000000000001";
 const projectId = "00000000-0000-4000-8000-000000000002";
 
-function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true } = {}) {
+function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true, native = false, sessionModel = { agent: "agy" }, createResult } = {}) {
   const hosts = [
     { label: "alpha", hostKind: cloud ? "cloud" : "mac", hostId: "00000000-0000-4000-8000-000000000003" },
     { label: "beta", hostId: "00000000-0000-4000-8000-000000000004" },
@@ -17,10 +17,11 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   const cloudRuntime = cloud ? cloudRuntimeFixture().runtime : undefined;
   const creates = [];
   const writes = [];
+  const requests = [];
   const manager = {
     verifySession: async () => ({ digest: "test" }),
     clientHosts: async () => hosts,
-    projectRequest: async () => ({ result: { revision: 1, projects: [{ id: projectId, sessionModel: { agent: "agy" } }] } }),
+    projectRequest: async () => ({ result: { revision: 1, projects: [{ id: projectId, sessionModel }] } }),
   };
   const exports = {
     AxoAccountManager: { getByName: () => manager },
@@ -50,10 +51,18 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
           };
           return { result: { response: { result: { capabilities } } } };
         }
+        if (frame.method === "tools/list") {
+          const properties = native ? { model: { type: "string" }, thinkingLevel: { type: "string" } } : {};
+          return { result: { response: { result: { tools: [{ name: "agents_create", inputSchema: { properties } }] } } } };
+        }
         if (frame.params.name === "sessions_create") {
           return { result: { response: { result: { structuredContent: { created: true, session: { id: "log" } } } } } };
         }
-        if (frame.params.name === "agents_create") creates.push([host.label, frame.params.arguments.harness]);
+        if (frame.params.name === "agents_create") {
+          creates.push([host.label, frame.params.arguments.harness]);
+          requests.push(frame.params.arguments);
+          if (createResult) return { result: { response: { result: createResult } } };
+        }
         if (rejectCreate) return { error: { code: -32005, message: "Lost response" } };
         return { result: { response: { result: { structuredContent: { created: true, agent: { id: "child" } } } } } };
       } };
@@ -95,7 +104,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   const discover = async (method, host) => (await settings(method, host))?.harnesses;
   const createSession = () => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
     name: "sessions_create", args: { idempotencyKey: "create-log" }, env: {}, exports, ctx: { exports } });
-  return { rpc, writes, creates, create, createSession, discover, settings };
+  return { rpc, requests, writes, creates, create, createSession, discover, settings };
 }
 
 test("automatic creation selects a host advertising the requested or inherited harness", async () => {
@@ -265,7 +274,7 @@ test("new workers route by Codex default and confirm settings without a project"
 });
 
 test("reject invalid settings before allocating a worker", async () => {
-  for (const args of [{ effort: "loud" }, { model: "codex/" }, { harness: "agy", effort: "high" },
+  for (const args of [{ effort: "loud" }, { model: "codex/" }, { harness: "agy", model: "codex/custom" }, { harness: "agy", effort: "high" },
     { effort: "high", thinkingLevel: "low" }]) {
     const { create, creates } = fleet({ alpha: ["codex"] });
     assert.equal((await create(args)).isError, true);
@@ -290,4 +299,38 @@ test("a Pi override applies only caller settings, including a model ID containin
   assert.ok(!result.isError);
   assert.deepEqual(writes[0][1].model, { provider: "local", id: "team/custom" });
   assert.equal(writes[0][1].thinkingLevel, undefined);
+});
+
+test("pinned AGY creation sends Helium and medium to native create exactly once", async () => {
+  const { rpc, creates, requests, writes } = fleet({ native: true, alpha: ["agy"] });
+  const args = { idempotencyKey: "helium-worker", harness: "agy", model: "antigravity/gemini-helium" };
+  const result = await rpc("tools/call", "beta", {
+    name: "agents_create", arguments: { ...args, effort: "medium" },
+  });
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.deepEqual(creates, [["beta", "agy"]]);
+  assert.deepEqual(requests, [{ ...args, thinkingLevel: "medium" }]);
+  assert.deepEqual(writes, []);
+});
+
+test("native create forwards effective settings and propagates conflicts without retrying", async () => {
+  const error = { code: "idempotencyConflict", message: "different request", retry: "never" };
+  const { create, requests, writes } = fleet({ native: true, alpha: ["codex"],
+    createResult: { isError: true, structuredContent: { error } } });
+  const result = await create({ effort: "high" });
+  assert.deepEqual(result.structuredContent.error, error);
+  assert.deepEqual(requests, [{ idempotencyKey: "create-child", harness: "codex",
+    model: "codex/gpt-6.3-astra", thinkingLevel: "high" }]);
+  assert.deepEqual(writes, []);
+});
+
+test("project AGY replay preserves the native request without writing session settings", async () => {
+  const sessionModel = { agent: "agy", model: { provider: "antigravity", id: "gemini-helium" }, thinkingLevel: "medium" };
+  const { create, requests, writes } = fleet({ native: true, sessionModel,
+    createResult: { structuredContent: { created: false, agent: { id: "child" } } } });
+  const result = await create({ projectId, workspace: "file://beta/tmp" });
+  assert.equal(result.structuredContent.created, false);
+  assert.deepEqual(requests, [{ idempotencyKey: "create-child", harness: "agy", workspace: "/tmp",
+    model: "antigravity/gemini-helium", thinkingLevel: "medium" }]);
+  assert.deepEqual(writes, []);
 });

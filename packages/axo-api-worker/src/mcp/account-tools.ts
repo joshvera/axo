@@ -1,4 +1,4 @@
-import { agentKindSchema, piModelRefSchema, supportsDraftModel, thinkingLevelSchema, type ProjectModel } from "@axo/protocol";
+import { agentKindSchema, piModelRefSchema, projectModelSchema, supportsDraftModel, thinkingLevelSchema, type ProjectModel } from "@axo/protocol";
 import { agentSessions, agentSessionsTool } from "./agent-sessions";
 import { HarnessCapabilitySchema, IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
 import { CLOUD_HOST_KIND } from "../cloud-host";
@@ -1183,10 +1183,8 @@ function creationSettings(args: Record<string, unknown>, harness: string, defaul
   const inherited = defaults?.agent === harness ? defaults : undefined;
   let model = inherited?.model;
   const effort = args.effort === undefined ? args.thinkingLevel : args.effort;
-  if (args.model !== undefined || effort !== undefined) {
-    if (args.sessionId !== undefined) return { error: "Model and effort overrides require a new session." };
-    const agent = agentKindSchema.safeParse(harness);
-    if (!agent.success || !supportsDraftModel(agent.data)) return { error: "This harness does not support model or effort overrides." };
+  if (args.sessionId !== undefined && (args.model !== undefined || effort !== undefined)) {
+    return { error: "Model and effort overrides require a new session." };
   }
   if (args.model !== undefined) {
     const value = typeof args.model === "string" ? args.model.trim() : "";
@@ -1206,7 +1204,27 @@ function creationSettings(args: Record<string, unknown>, harness: string, defaul
   const level = thinkingLevelSchema.optional().safeParse(effort);
   if (!level.success) return { error: "Invalid thinking level." };
   const thinkingLevel = level.data ?? inherited?.thinkingLevel;
+  if (model) {
+    if (!projectModelSchema.safeParse({ agent: harness, model, thinkingLevel }).success)
+      return { error: "Unsupported model for this harness. AGY requires an antigravity/modelId." };
+  } else if (thinkingLevel) {
+    const agent = agentKindSchema.safeParse(harness);
+    if (!agent.success || !supportsDraftModel(agent.data)) return { error: "This harness requires a compatible model for effort overrides." };
+  }
   return { settings: model || thinkingLevel ? { model, thinkingLevel } : undefined };
+}
+
+async function hostCreateProperties(accountId: string, hostId: string, clientId: string, access: AgentAccessLevel,
+  rpcId: JsonRpcId, ctx: ExecutionContext) {
+  const probe = await callHostMcp(accountId, hostId, clientId, access,
+    { jsonrpc: "2.0", id: rpcId, method: "tools/list", params: {} }, 4_000, ctx);
+  const response = "result" in probe && isRecord(probe.result) && isRecord(probe.result.response) ? probe.result.response.result : null;
+  if (!isRecord(response) || !Array.isArray(response.tools)) return null;
+  for (const tool of response.tools) {
+    if (isRecord(tool) && tool.name === "agents_create" && isRecord(tool.inputSchema)
+      && isRecord(tool.inputSchema.properties)) return tool.inputSchema.properties;
+  }
+  return null;
 }
 
 async function handleFleetAgentsCreate(
@@ -1354,6 +1372,20 @@ async function handleFleetAgentsCreate(
   if (!cloud) delete forwardedArgs.model;
   delete forwardedArgs.effort;
   delete forwardedArgs.thinkingLevel;
+
+  // New daemons fingerprint and confirm both settings during create. Never retry a failed
+  // native create through the legacy path, which would discard the conflict check.
+  let nativeSettings = false;
+  if (settings && !cloud && target.online) {
+    const properties = await hostCreateProperties(accountId, target.hostId, clientId, access, rpcId, ctx);
+    if (!properties) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+      "Could not verify host creation capabilities. No agent was created.", "safe"));
+    nativeSettings = Object.hasOwn(properties, "model") && Object.hasOwn(properties, "thinkingLevel");
+    if (nativeSettings) {
+      if (settings.model) forwardedArgs.model = `${settings.model.provider}/${settings.model.id}`;
+      if (settings.thinkingLevel) forwardedArgs.thinkingLevel = settings.thinkingLevel;
+    }
+  }
   if (forwardedSessionId !== undefined) {
     forwardedArgs.sessionId = forwardedSessionId;
   }
@@ -1415,7 +1447,7 @@ async function handleFleetAgentsCreate(
     // Replays may already have a different model. Only configure fresh sessions.
     let modelError = false;
     if (settings && typeof sc.created !== "boolean") throw new Error("Missing creation status");
-    if (settings && sc.created === true) {
+    if (settings && !nativeSettings && sc.created === true) {
       const stub = ctx.exports.AxoHostDO.getByName(hostDOName(accountId, target.hostId)) as unknown as McpHostStub;
       const saved = await stub.command("axo.remote.session.model.set", {
         target: { hostId: target.hostId, hostGeneration: target.hostGeneration }, sessionId: rawSessionId,
@@ -1610,12 +1642,8 @@ async function executeManagedAgentToolOnHost(input: {
       rawArgs.sessionId = qualified.rawId;
     }
     if (target.kind !== CLOUD_HOST_KIND) {
-      const probe = await callHostMcp(accountId, target.hostId, clientId, access,
-        { jsonrpc: "2.0", id: rpcId, method: "tools/list", params: {} }, 4_000, ctx);
-      const response = "result" in probe && isRecord(probe.result) && isRecord(probe.result.response) ? probe.result.response.result : null;
-      const supported = isRecord(response) && Array.isArray(response.tools) && response.tools.some(tool =>
-        isRecord(tool) && tool.name === "agents_create" && isRecord(tool.inputSchema)
-        && isRecord(tool.inputSchema.properties) && Object.hasOwn(tool.inputSchema.properties, "sessionId"));
+      const properties = await hostCreateProperties(accountId, target.hostId, clientId, access, rpcId, ctx);
+      const supported = properties && Object.hasOwn(properties, "sessionId");
       if (!supported) return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported",
         "This host does not support agents_create({ sessionId }); update its daemon to attach an existing session.", "never"));
     }
