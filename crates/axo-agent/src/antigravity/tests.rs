@@ -311,6 +311,9 @@ for key, value, effort in [("model","gemini-helium","high"),("thought_level","me
     req=read()
     assert req["method"]=="session/set_config_option"
     assert req["params"]==dict(sessionId="s",configId=key,value=value)
+    if key=="thought_level":
+        # agy 1.6.1 can echo the previous model selection during the effort RPC.
+        send(method="session/update",params=dict(sessionId="s",update=dict(sessionUpdate="config_option_update",configOptions=options("gemini-helium","high"))))
     send(id=req["id"],result=dict(configOptions=options("gemini-helium",effort)))
 close()
 "#,
@@ -386,35 +389,77 @@ assert sys.stdin.read()==""
 #[tokio::test]
 #[ignore = "manual, opens and closes a real isolated agy session without prompting"]
 async fn installed_helium_selection() {
+    installed_session(false).await;
+}
+
+#[tokio::test]
+#[ignore = "manual, requires explicit one-turn authorization and native Ultra"]
+async fn installed_helium_one_turn() {
+    assert_eq!(
+        std::env::var("AXO_AGY_ONE_TURN").as_deref(),
+        Ok("helium-medium")
+    );
+    installed_session(true).await;
+}
+
+async fn installed_session(generate: bool) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let root = Fixture(crate::test_directory());
+    fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = root.0.join("work");
     fs::create_dir(&workspace).unwrap();
+    let state = root.0.join("state");
     let installed = discover(&home)
         .await
         .unwrap()
-        .with_fresh_state(&root.0.join("state"))
+        .with_fresh_state(&state)
         .unwrap();
+    assert_eq!(installed.version.to_string(), "1.6.1");
+    let profile = state.join("antigravity-cli");
+    fs::create_dir(&profile).unwrap();
+    let settings = json!({"permissions":{"deny":[
+        "read_file(*)","write_file(*)","command(*)","unsandboxed(*)",
+        "read_url(*)","execute_url(*)","mcp(*)"
+    ]}});
+    fs::write(
+        profile.join("settings.json"),
+        serde_json::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
     let (commands, requests) = command_channel();
     let (tx, mut events) = mpsc::unbounded_channel();
+    let cwd = workspace.clone();
     let task = tokio::spawn(async move {
         installed
-            .run(&workspace, requests, |event| tx.send(event).is_ok())
+            .run(&cwd, requests, |event| tx.send(event).is_ok())
             .await
     });
     let wait = Duration::from_secs(50);
     let bound = timeout(wait, events.recv()).await.unwrap();
-    assert!(matches!(bound, Some(AgentEvent::Bound { .. })), "{bound:?}");
-    assert_eq!(
-        commands
-            .set_model(Some(HELIUM), Some("medium"), wait)
-            .await
-            .unwrap(),
-        Accepted
-    );
-    assert!(
-        matches!(events.recv().await, Some(AgentEvent::Event{name,..}) if name=="antigravity.entitlement")
-    );
+    if let Some(AgentEvent::LinkFailed { reason }) = &bound {
+        panic!("session failed: {reason}")
+    }
+    assert!(matches!(bound, Some(AgentEvent::Bound { .. })));
+    let Some(AgentEvent::Event { name, data, .. }) = timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("missing tier")
+    };
+    assert_eq!(name, "antigravity.entitlement");
+    eprintln!("native ACP entitlement {data}");
+    assert_eq!(data["tier"], "g1-ultra-tier");
+    assert_eq!(data["eligible"], true);
+    assert_eq!(data["heliumMedium"], true);
+    let selection = commands.set_model(Some(HELIUM), Some("medium"), wait).await;
+    if !matches!(selection, Ok(Accepted)) {
+        drop(commands);
+        timeout(wait, task).await.unwrap().unwrap();
+        while let Some(event) = events.recv().await {
+            if let AgentEvent::LinkFailed { reason } = event {
+                eprintln!("selection failed: {reason}");
+            }
+        }
+        panic!("no model confirmation; no prompt sent");
+    }
     let Some(AgentEvent::Event { name, data, .. }) = timeout(WAIT, events.recv()).await.unwrap()
     else {
         panic!("missing model confirmation")
@@ -423,10 +468,66 @@ async fn installed_helium_selection() {
     assert_eq!(data["model"]["id"], "gemini-helium");
     assert_eq!(data["thinkingLevel"], "medium");
     eprintln!("confirmed {data}");
-    assert_eq!(commands.shutdown(WAIT).await.unwrap(), Accepted);
+    assert!(fs::read_dir(&workspace).unwrap().next().is_none());
+    let mut answer = false;
+    let mut streamed = false;
+    let mut settled = false;
+    if generate {
+        let prompt = "Do not use tools. Reply with exactly AXO_OK and nothing else.";
+        let id = axo_protocol::commands::CommandId::try_from(axo_protocol::new_uuid_v4().unwrap())
+            .unwrap();
+        eprintln!("dispatching one prompt; no retries");
+        let dispatch = commands
+            .send_message(prompt, None, Some(&id), &[], WAIT)
+            .await;
+        if matches!(dispatch, Ok(Accepted)) {
+            let until = tokio::time::Instant::now() + Duration::from_secs(90);
+            while let Ok(Some(event)) = tokio::time::timeout_at(until, events.recv()).await {
+                match event {
+                    AgentEvent::Event { name, data, .. } if name == "agent.settled" => {
+                        settled = data["stopReason"] == "end_turn";
+                        break;
+                    }
+                    AgentEvent::Event { name, data, .. }
+                        if name == "message.end" && data["message"]["role"] == "assistant" =>
+                    {
+                        answer = data["message"]["content"][0]["text"]
+                            .as_str()
+                            .is_some_and(|t| t.trim() == "AXO_OK");
+                    }
+                    AgentEvent::Event { name, .. } if name == "message.update" => streamed = true,
+                    AgentEvent::LinkFailed { reason } => {
+                        eprintln!("link failed: {reason}");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let shutdown = commands.shutdown(WAIT).await;
+    drop(commands);
     timeout(wait, task).await.unwrap().unwrap();
-    let last = events.recv().await;
-    assert!(last.is_none(), "{last:?}");
+    let mut failed = false;
+    while let Some(event) = events.recv().await {
+        if let AgentEvent::LinkFailed { reason } = event {
+            eprintln!("shutdown failed: {reason}");
+            failed = true;
+        }
+    }
+    let empty = fs::read_dir(&workspace).unwrap().next().is_none();
+    let path = root.0.clone();
+    drop(root);
+    assert!(!path.exists() && empty);
+    assert!(!failed && matches!(shutdown, Ok(Accepted)));
+    eprintln!("shutdown complete, workspace empty, temporary state removed");
+    if generate {
+        assert!(
+            streamed && settled && answer,
+            "no verified AXO_OK turn; do not retry"
+        );
+        eprintln!("streamed AXO_OK and received end_turn");
+    }
 }
 
 const DRAIN: &str = r#"

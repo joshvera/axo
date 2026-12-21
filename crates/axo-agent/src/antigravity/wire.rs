@@ -227,6 +227,19 @@ impl Connection {
             }
             if let Some(options) = configuring.and_then(|session| configuration(&frame, session)) {
                 let (model, effort) = selection(options)?;
+                // agy can echo the preceding RPC's snapshot during this RPC.
+                // Once a new selection has arrived, a reversal is a conflict.
+                if notified.is_none() && selection(&self.options)? == (model, effort) {
+                    continue;
+                }
+                if notified
+                    .as_ref()
+                    .is_some_and(|(m, e): &(String, String)| m != model || e != effort)
+                {
+                    return Err(io::Error::other(
+                        "conflicting agy configuration notifications",
+                    ));
+                }
                 notified = Some((model.to_owned(), effort.to_owned()));
             }
             if frame.get("method").is_none() {
