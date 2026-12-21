@@ -19,7 +19,9 @@ const updateSchema = z.object({
 const createTextSchema = z.object({ purpose: agentTextSchema.optional(), statusText: agentTextSchema.optional() });
 type TextPatch = z.infer<typeof createTextSchema> | { purpose?: string | null; statusText?: string | null };
 type MetadataRow = { session_id: string; purpose: string | null; status_text: string | null; updated_at: string | null; agent_json: string | null };
-type McpInput = { accountId: string; clientId: string; frame: unknown; deadlineMs: number; access?: "all" | "owned" };
+// Internal HostDO envelope only. Never interpret placement instructions inside a caller's MCP frame.
+export type CreatePlacement = { key: string; candidate?: string };
+type McpInput = { cloudCreate?: boolean; placement?: CreatePlacement; accountId: string; clientId: string; frame: unknown; deadlineMs: number; access?: "all" | "owned" };
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -149,7 +151,60 @@ export class ManagedAgentMetadata {
     return toolReply(frame, { agents: page, ...(last && sorted.length > limit ? { nextCursor: `l1:${parseAgentSortSeconds(last)}:${last.id}` } : {}) });
   }
 
+  // The account's virtual host exists independently of the physical fleet. Reserve before
+  // dispatch and retain uncertain placements for the lifetime of the daemon create key.
+  private placement(clientId: string, { key, candidate }: CreatePlacement): HostCommandOutcome {
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS managed_agent_placements (
+      client_id TEXT NOT NULL, creation_key TEXT NOT NULL, host_id TEXT NOT NULL,
+      PRIMARY KEY (client_id, creation_key))`);
+    if (candidate) this.sql.exec(
+      "INSERT OR IGNORE INTO managed_agent_placements (client_id, creation_key, host_id) VALUES (?, ?, ?)",
+      clientId, key, candidate);
+    const row = this.sql.exec<{ host_id: string }>(
+      "SELECT host_id FROM managed_agent_placements WHERE client_id = ? AND creation_key = ?", clientId, key).toArray()[0];
+    return { result: { placement: row?.host_id ?? null } };
+  }
+
+  // The cloud runtime persists its creation key before committing the model transcript.
+  // Only its first successful response proves that commit. A replay may show later edits.
+  private cloudModelConfirmed(client: string, key: string, model: string, session: string, created: unknown): boolean {
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS managed_cloud_model_receipts (
+      client_id TEXT NOT NULL, creation_key TEXT NOT NULL, model TEXT NOT NULL, session_id TEXT NOT NULL,
+      PRIMARY KEY (client_id, creation_key))`);
+    if (created === true) this.sql.exec(
+      "INSERT OR IGNORE INTO managed_cloud_model_receipts VALUES (?, ?, ?, ?)", client, key, model, session);
+    return typeof created === "boolean" && this.sql.exec(
+      "SELECT 1 FROM managed_cloud_model_receipts WHERE client_id=? AND creation_key=? AND model=? AND session_id=?",
+      client, key, model, session).toArray().length === 1;
+  }
+
+  private readonly creates = new Map<string, Promise<void>>();
+
   async call(input: McpInput, online: boolean, forward: (input: McpInput) => Promise<HostCommandOutcome>): Promise<HostCommandOutcome> {
+    if (input.placement) return this.placement(input.clientId, input.placement);
+    const frame = input.frame;
+    if (!record(frame) || frame.method !== "tools/call" || !record(frame.params) || frame.params.name !== "agents_create"
+      || !record(frame.params.arguments) || typeof frame.params.arguments.idempotencyKey !== "string") {
+      return this.dispatch(input, online, forward);
+    }
+
+    // All contenders now reach this same HostDO. Await the preceding dispatch, even
+    // on failure, then let the host reconcile the key against the actual request.
+    const key = JSON.stringify([input.clientId, frame.params.arguments.idempotencyKey]);
+    const prior = this.creates.get(key);
+    let release!: () => void;
+    const tail = new Promise<void>(resolve => { release = resolve; });
+    this.creates.set(key, tail);
+    try {
+      await prior;
+      return await this.dispatch(input, online, forward);
+    } finally {
+      release();
+      if (this.creates.get(key) === tail) this.creates.delete(key);
+    }
+  }
+
+  private async dispatch(input: McpInput, online: boolean, forward: (input: McpInput) => Promise<HostCommandOutcome>): Promise<HostCommandOutcome> {
     const frame = input.frame;
     if (!record(frame) || frame.method !== "tools/call" || !record(frame.params)) return forward(input);
     const name = frame.params.name;
@@ -197,6 +252,12 @@ export class ManagedAgentMetadata {
     const outcome = await forward({ ...input, frame: { ...frame, params: { ...frame.params, name: forwardedName, arguments: forwardedArgs } } });
     const data = payload(outcome);
     if (!data) return outcome;
+    if (input.cloudCreate && creationKey && typeof args.model === "string") {
+      if (!record(data.agent) || typeof data.agent.id !== "string"
+        || !this.cloudModelConfirmed(input.clientId, creationKey, args.model, data.agent.id, data.created)) {
+        return failure(frame, "Cannot confirm the original cloud model change. Check the session before prompting.", "agentUnavailable");
+      }
+    }
     if (record(data.agent)) {
       const agent = data.agent;
       this.remember(agent, input.clientId);

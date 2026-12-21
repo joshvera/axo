@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EXTENSION_ID, ExtensionSettingsSchema } from "../../../mcp/managed-agents/schema/draft/schema.ts";
+import { cloudHostId } from "../src/cloud-host.ts";
+import { ManagedAgentMetadata } from "../src/mcp/agent-metadata.ts";
+import { sqlStorage } from "./sql-storage.ts";
 import { cloudMcpCall } from "../src/cloud-agent/mcp.ts";
 import { cloudRuntimeFixture } from "./cloud-runtime-fixture.ts";
 import { newSessionToken, formatSessionToken } from "../src/auth/session.ts";
@@ -9,12 +12,17 @@ import { callAccountTool, serveAccountManagedAgentsMcp, serveHostManagedAgentsMc
 const accountId = "00000000-0000-4000-8000-000000000001";
 const projectId = "00000000-0000-4000-8000-000000000002";
 
-function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true, native = false, sessionModel = { agent: "agy" }, createResult } = {}) {
+const directory = accountId + ":" + await cloudHostId(accountId);
+
+function fleet({ placementSql = sqlStorage(), alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true, native = true, sessionModel = { agent: "agy" }, createResult } = {}) {
+  const registry = new ManagedAgentMetadata(placementSql, () => [], () => {});
   const hosts = [
     { label: "alpha", hostKind: cloud ? "cloud" : "mac", hostId: "00000000-0000-4000-8000-000000000003" },
     { label: "beta", hostId: "00000000-0000-4000-8000-000000000004" },
   ];
-  const cloudRuntime = cloud ? cloudRuntimeFixture().runtime : undefined;
+  const cloudFixture = cloud ? cloudRuntimeFixture() : undefined;
+  const cloudRuntime = cloudFixture?.runtime;
+  if (cloud) ManagedAgentMetadata.migrate(placementSql);
   const creates = [];
   const writes = [];
   const requests = [];
@@ -26,14 +34,18 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   const exports = {
     AxoAccountManager: { getByName: () => manager },
     AxoHostDO: { getByName(name) {
+      if (name === directory) return {
+        mcpCall: input => registry.call(input, true, () => { throw new Error("Placement cannot reach a daemon"); }),
+      };
       const host = hosts.find(h => name === accountId + ":" + h.hostId);
       assert.ok(host);
       const catalog = host.label === "alpha" ? alpha : beta;
       return { async command(method, params) {
         writes.push([method, params]);
         return { result: { saved } };
-      }, async presence() { return { online: catalog !== "offline" }; }, async mcpCall({ frame }) {
-        if (host.hostKind === "cloud") return cloudMcpCall(cloudRuntime, frame);
+      }, async presence() { return { online: catalog !== "offline" }; }, async mcpCall(input) {
+        const { frame } = input;
+        if (host.hostKind === "cloud") return registry.call(input, true, request => cloudMcpCall(cloudRuntime, request.frame));
         const first = host.label === "alpha";
         if (frame.method === "server/discover" || frame.method === "initialize") {
           if (catalog === "failed") return { error: { code: -32005, message: "Unavailable" } };
@@ -68,7 +80,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
       } };
     } },
   };
-  const create = args => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
+  const create = (args, clientId = "test-client") => callAccountTool({ accountId, clientId, sessionDigest: "test",
     name: "agents_create", args: { idempotencyKey: "create-child", ...args }, env: {}, exports, ctx: { exports } });
   const rpc = async (method, host, params) => {
     const request = new Request("https://test.invalid/mcp", {
@@ -104,7 +116,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   const discover = async (method, host) => (await settings(method, host))?.harnesses;
   const createSession = () => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
     name: "sessions_create", args: { idempotencyKey: "create-log" }, env: {}, exports, ctx: { exports } });
-  return { rpc, requests, writes, creates, create, createSession, discover, settings };
+  return { cloudFixture, cloudRuntime, rpc, requests, writes, creates, create, createSession, discover, settings };
 }
 
 test("automatic creation selects a host advertising the requested or inherited harness", async () => {
@@ -262,14 +274,12 @@ test("new workers route by Codex default and confirm settings without a project"
     [{ harness: "codex", effort: "low" }, "gpt-6.3-astra", "low"],
     [{ model: "codex/custom", thinkingLevel: "high" }, "custom", "high"],
   ]) {
-    const { create, creates, writes } = fleet({ beta: ["codex"] });
+    const { create, creates, requests, writes } = fleet({ beta: ["codex"] });
     const result = await create(args);
     assert.deepEqual(creates, [["beta", "codex"]]);
     assert.ok(!result.isError, JSON.stringify(result));
-    assert.deepEqual(writes, [["axo.remote.session.model.set", {
-      target: { hostId: "00000000-0000-4000-8000-000000000004", hostGeneration: undefined },
-      sessionId: "child", model: { provider: "codex", id }, thinkingLevel,
-    }]]);
+    assert.deepEqual(requests, [{ idempotencyKey: "create-child", harness: "codex", model: `codex/${id}`, thinkingLevel }]);
+    assert.deepEqual(writes, []);
   }
 });
 
@@ -282,23 +292,25 @@ test("reject invalid settings before allocating a worker", async () => {
   }
 });
 
-test("per-host creation stays pinned and fails clearly if settings are unconfirmed", async () => {
-  const { rpc, creates, writes } = fleet({ alpha: ["codex"], beta: ["codex"], saved: false });
-  const result = await rpc("tools/call", "beta", {
-    name: "agents_create", arguments: { idempotencyKey: "pinned-create", effort: "high" },
+for (const cloud of [false, true]) {
+  test(`${cloud ? "cloud" : "legacy"} creation rejects unsupported settings before allocation, even on retry`, async () => {
+    const { create, creates, writes, cloudRuntime } = fleet({ native: false, cloud, saved: false });
+    for (const effort of ["low", "low", "high"]) {
+      const result = await create({ harness: "pi", effort });
+      assert.equal(result.structuredContent.error?.code, "unsupported", JSON.stringify(result));
+    }
+    assert.deepEqual(creates, []);
+    assert.deepEqual(writes, []);
+    assert.equal(cloudRuntime?.creation("create-child"), undefined);
   });
-  assert.deepEqual(creates, [["beta", "codex"]]);
-  assert.equal(writes[0][1].thinkingLevel, "high");
-  assert.equal(result.isError, true);
-  assert.match(result.structuredContent.error.message, /beta:child.*before sending a prompt/);
-});
+}
 
 test("a Pi override applies only caller settings, including a model ID containing slashes", async () => {
-  const { create, writes } = fleet();
+  const { create, requests, writes } = fleet();
   const result = await create({ harness: "pi", model: "local/team/custom" });
   assert.ok(!result.isError);
-  assert.deepEqual(writes[0][1].model, { provider: "local", id: "team/custom" });
-  assert.equal(writes[0][1].thinkingLevel, undefined);
+  assert.deepEqual(requests, [{ idempotencyKey: "create-child", harness: "pi", model: "local/team/custom" }]);
+  assert.deepEqual(writes, []);
 });
 
 test("pinned AGY creation sends Helium and medium to native create exactly once", async () => {
@@ -333,4 +345,44 @@ test("project AGY replay preserves the native request without writing session se
   assert.deepEqual(requests, [{ idempotencyKey: "create-child", harness: "agy", workspace: "/tmp",
     model: "antigravity/gemini-helium", thinkingLevel: "medium" }]);
   assert.deepEqual(writes, []);
+});
+
+test("an ambiguous create stays on its original host after restart and harness drift", async () => {
+  const placementSql = sqlStorage();
+  const first = fleet({ placementSql, alpha: ["agy"], rejectCreate: true });
+  const args = { harness: "agy" };
+  assert.equal((await first.create(args)).isError, true);
+  assert.deepEqual(first.creates, [["alpha", "agy"]]);
+  const retry = fleet({ placementSql, alpha: ["pi"] });
+  await retry.create(args);
+  assert.deepEqual(retry.creates, [["alpha", "agy"]]);
+  const changed = await retry.create({ ...args, workspace: "file://beta/tmp" });
+  assert.equal(changed.structuredContent.error.code, "idempotencyConflict");
+  await retry.create(args, "different-client");
+  assert.deepEqual(retry.creates, [["alpha", "agy"], ["beta", "agy"]]);
+  const offline = fleet({ placementSql, alpha: "offline" });
+  assert.equal((await offline.create(args)).structuredContent.error.code, "agentUnavailable");
+  assert.deepEqual(offline.creates, []);
+});
+
+test("competing automatic placements never dispatch the same client key to two hosts", async () => {
+  const placementSql = sqlStorage();
+  const left = fleet({ placementSql, alpha: ["agy"] });
+  const right = fleet({ placementSql, alpha: ["pi"] });
+  const results = await Promise.all([left.create({ harness: "agy" }), right.create({ harness: "agy" })]);
+  assert.ok(results.some(result => !result.isError));
+  assert.equal(new Set([...left.creates, ...right.creates].map(([host]) => host)).size, 1);
+});
+
+test("cloud replay cannot report success after the original model change failed to commit", async () => {
+  const { create, cloudFixture, cloudRuntime } = fleet({ cloud: true });
+  cloudFixture.failAt(1);
+  const args = { harness: "pi", model: "automodel" };
+  assert.equal((await create(args)).isError, true);
+  const id = cloudRuntime.creation("create-child");
+  assert.ok(id, "the session was allocated before the model transcript write failed");
+  const replay = await create(args);
+  assert.equal(replay.isError, true, JSON.stringify(replay));
+  assert.match(replay.structuredContent.error.message, /confirm/);
+  assert.equal(cloudRuntime.creation("create-child"), id);
 });

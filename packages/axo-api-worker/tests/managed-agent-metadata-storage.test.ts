@@ -78,3 +78,22 @@ test("offline MCP reads preserve Antigravity session identity without implying a
   assert.equal(result.agent.harness, "agy");
   assert.equal(result.agent.status, "unavailable");
 });
+
+test("concurrent creates for one principal and key serialize across daemon awaits", async () => {
+  const sql = sqlStorage();
+  ManagedAgentMetadata.migrate(sql);
+  const store = new ManagedAgentMetadata(sql, () => [], () => {});
+  const create = input("agents_create", { idempotencyKey: "worker-key", harness: "pi" });
+  let active = 0;
+  let peak = 0;
+  const forward = async () => {
+    active++;
+    peak = Math.max(peak, active);
+    await Promise.resolve();
+    active--;
+    return response({ agent, created: false });
+  };
+  const results = await Promise.all([store.call(create, true, forward), store.call(create, true, forward)]);
+  assert.equal(peak, 1);
+  for (const result of results) assert.equal(data(result).agent.id, id);
+});

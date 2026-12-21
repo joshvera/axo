@@ -353,15 +353,19 @@ test("agents_create({ projectId }) validates project before creation, strips pro
   const receivedFrames: Array<Record<string, unknown>> = [];
   let newSessionId = crypto.randomUUID();
   let isNew = true;
+  let modelAccepted = true;
   daemon.answer("axo.remote.mcp", (rawParams) => {
     const params = rawParams as { frame: Record<string, unknown> };
     const frame = params.frame;
     if (frame.method === "tools/list") return { response: { jsonrpc: "2.0", id: frame.id, result: {
-      tools: [{ name: "agents_create", inputSchema: { type: "object", properties: { sessionId: { type: "string" } } } }],
+      tools: [{ name: "agents_create", inputSchema: { type: "object", properties: { sessionId: { type: "string" }, model: { type: "string" }, thinkingLevel: { type: "string" } } } }],
     } } };
     const toolParams = frame.params as { name?: string; arguments?: Record<string, unknown> } | undefined;
     if (frame.method === "tools/call" && toolParams?.name === "agents_create") {
       receivedFrames.push(frame);
+      if (!modelAccepted) return { response: { jsonrpc: "2.0", id: frame.id, result: {
+        isError: true, structuredContent: { error: { code: "agentUnavailable", message: "agent did not confirm requested configuration" } },
+      } } };
       const agent = {
         id: newSessionId,
         sessionId: newSessionId,
@@ -404,19 +408,19 @@ test("agents_create({ projectId }) validates project before creation, strips pro
   assert.equal(receivedFrames.length, 0, "agents:own token must not file into projects");
 
   const writes: unknown[] = [];
-  let modelAccepted = true;
   daemon.answer("axo.remote.session.model.set", params => {
     writes.push(params);
-    return { saved: modelAccepted };
+    return { saved: true };
   });
 
   // An unconfigured project uses the deployment default unless the caller selects a different harness.
   const unconfigured = { idempotencyKey: "no-default", workspace: "file://mac_studio/tmp", projectId };
   const fallback = await callTool(h, owner.headers, "agents_create", { ...unconfigured, idempotencyKey: "fallback" });
   assert.equal(fallback.isError, false);
-  assert.deepEqual(writes, [{ target: { hostId: host.hostId, hostGeneration: host.hostGeneration },
-    sessionId: newSessionId, model: { provider: "codex", id: "gpt-6.3-astra" }, thinkingLevel: "medium" }]);
-  writes.length = 0;
+  assert.deepEqual((receivedFrames[0]?.params as { arguments: unknown }).arguments, {
+    idempotencyKey: "fallback", harness: "codex", workspace: "/tmp", model: "codex/gpt-6.3-astra", thinkingLevel: "medium",
+  });
+  assert.deepEqual(writes, []);
   receivedFrames.length = 0;
   const legacy = await callTool(h, owner.headers, "agents_create", { ...unconfigured, harness: "pi" });
   assert.equal(legacy.isError, false);
@@ -457,25 +461,27 @@ test("agents_create({ projectId }) validates project before creation, strips pro
   assert.equal("projectId" in forwardedArgs, false, "projectId must be stripped before forwarding to axod");
 
   assert.equal(forwardedArgs.harness, "codex");
-  assert.deepEqual(writes, [{ target: { hostId: host.hostId, hostGeneration: host.hostGeneration },
-    sessionId: newSessionId, model, thinkingLevel: "high" }]);
+  assert.equal(forwardedArgs.model, "local/fast");
+  assert.equal(forwardedArgs.thinkingLevel, "high");
   isNew = false;
   const retried = await callTool(h, owner.headers, "agents_create", {
     idempotencyKey: "proj-create-ok-1", name: "Spock DST", workspace: "file://mac_studio/tmp", projectId,
   });
   assert.equal(retried.isError, false);
-  assert.equal(writes.length, 1, "a replay must leave the current model untouched");
+  assert.deepEqual((receivedFrames.at(-1)?.params as { arguments: unknown }).arguments, forwardedArgs);
   isNew = true;
   const attached = await callTool(h, owner.headers, "agents_create", {
     idempotencyKey: "proj-attach", harness: "codex", sessionId: `mac_studio:${newSessionId}`, projectId,
   });
   assert.equal(attached.isError, false);
-  assert.equal(writes.length, 1, "attaching to an existing log must leave its settings alone");
+  assert.deepEqual((receivedFrames.at(-1)?.params as { arguments: unknown }).arguments,
+    { idempotencyKey: "proj-attach", harness: "codex", sessionId: newSessionId });
   const explicit = await callTool(h, owner.headers, "agents_create", {
     idempotencyKey: "proj-explicit", harness: "pi", workspace: "file://mac_studio/tmp", projectId,
   });
   assert.equal(explicit.isError, false);
-  assert.equal(writes.length, 1, "an explicit different harness must not receive another harness’s model");
+  assert.deepEqual((receivedFrames.at(-1)?.params as { arguments: unknown }).arguments,
+    { idempotencyKey: "proj-explicit", harness: "pi", workspace: "/tmp" });
 
   // Confirm the session is now stored in the project.
   const fetched = await callTool(h, owner.headers, "projects_get", { projectId });
@@ -487,17 +493,15 @@ test("agents_create({ projectId }) validates project before creation, strips pro
   });
   assert.equal(override.isError, false);
   assert.deepEqual((receivedFrames.at(-1)?.params as { arguments: unknown }).arguments,
-    { idempotencyKey: "override", harness: "codex", workspace: "/tmp" });
-  assert.deepEqual(writes.at(-1), { target: { hostId: host.hostId, hostGeneration: host.hostGeneration },
-    sessionId: newSessionId, model: { provider: "codex", id: "custom" }, thinkingLevel: "low" });
+    { idempotencyKey: "override", harness: "codex", workspace: "/tmp", model: "codex/custom", thinkingLevel: "low" });
   modelAccepted = false;
   newSessionId = crypto.randomUUID();
   const failed = await callTool(h, owner.headers, "agents_create", {
     idempotencyKey: "model-failure", harness: "codex", workspace: "file://mac_studio/tmp", projectId,
   });
   assert.equal(failed.isError, true);
-  assert.match(JSON.stringify(failed.data), /could not confirm.*before sending a prompt/);
-  assert.equal(writes.length, 3);
+  assert.match(JSON.stringify(failed.data), /agent did not confirm requested configuration/);
+  assert.deepEqual(writes, [], "physical creation must never issue a separate model command");
 });
 
 test("project coordinator and session models round-trip independently through MCP", async t => {
@@ -523,4 +527,20 @@ test("project coordinator and session models round-trip independently through MC
   const remaining = await read();
   assert.equal(remaining.coordinatorModel, undefined);
   assert.deepEqual(remaining.sessionModel, sessionModel);
+});
+
+test("confirmed cloud model creation replays without reverting later effort edits", async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { headers } = await signInNative(h, crypto.randomUUID());
+  const args = { idempotencyKey: "cloud-receipt", workspace: "file://axo_cloud/", harness: "pi", model: "automodel" };
+  const first = await callTool(h, headers, "agents_create", args);
+  assert.equal(first.data.created, true, JSON.stringify(first));
+  const agent = first.data.agent;
+  assert.ok(agent && typeof agent === "object" && "id" in agent && typeof agent.id === "string");
+  const edited = await callTool(h, headers, "agents_configure", { agentId: agent.id, thinkingLevel: "high" });
+  assert.equal(edited.isError, false, JSON.stringify(edited));
+  const replay = await callTool(h, headers, "agents_create", args);
+  assert.equal(replay.data.created, false, JSON.stringify(replay));
+  assert.partialDeepStrictEqual(replay.data.agent, { id: agent.id, thinkingLevel: "high" });
 });

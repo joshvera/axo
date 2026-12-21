@@ -1,8 +1,8 @@
 import { agentKindSchema, piModelRefSchema, projectModelSchema, supportsDraftModel, thinkingLevelSchema, type ProjectModel } from "@axo/protocol";
 import { agentSessions, agentSessionsTool } from "./agent-sessions";
 import { HarnessCapabilitySchema, IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
-import { CLOUD_HOST_KIND } from "../cloud-host";
-import { agentTextProperty } from "../mcp/agent-metadata";
+import { cloudHostId, CLOUD_HOST_KIND } from "../cloud-host";
+import { agentTextProperty, type CreatePlacement } from "../mcp/agent-metadata";
 import { hostIdSchema } from "@axo/protocol/v1";
 import { requireAccount, type AgentAccessLevel, type AuthExports } from "../auth/account-access";
 import { APP_ORIGIN, type AuthEnvironment } from "../auth/config";
@@ -195,6 +195,8 @@ type McpHostStub = {
   presence?(): Promise<{ online: boolean; hostGeneration: string | null }>;
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
   mcpCall(input: {
+    placement?: CreatePlacement;
+    cloudCreate?: boolean;
     accountId: string;
     clientId: string;
     frame: unknown;
@@ -1227,6 +1229,24 @@ async function hostCreateProperties(accountId: string, hostId: string, clientId:
   return null;
 }
 
+// clientHosts initializes this account's cloud HostDO even when all physical hosts
+// are offline. Placement is internal RPC metadata, never a daemon or public MCP tool.
+async function createPlacement(ctx: ExecutionContext, accountId: string, clientId: string, placement: CreatePlacement) {
+  try {
+    const name = hostDOName(accountId, await cloudHostId(accountId));
+    const directory = ctx.exports.AxoHostDO.getByName(name) as unknown as McpHostStub;
+    const reply = await directory.mcpCall({ accountId, clientId, placement, frame: null, deadlineMs: 4_000 });
+    if ("result" in reply && isRecord(reply.result)) {
+      if (reply.result.placement === null && !placement.candidate) return null;
+      const host = hostIdSchema.safeParse(reply.result.placement);
+      if (host.success) return host.data;
+    }
+  } catch {
+    // An uncertain reservation cannot safely be bypassed by selecting another host.
+  }
+  return undefined;
+}
+
 async function handleFleetAgentsCreate(
   env: ManagedAgentsMcpEnv,
   body: JsonRpcRequest,
@@ -1295,6 +1315,13 @@ async function handleFleetAgentsCreate(
     "Specify a valid harness. Attaching to an existing session requires an explicit harness.", "never"));
   const harness = selected.data;
 
+  const key = args.idempotencyKey;
+  if (typeof key !== "string" || !/^[A-Za-z0-9_.:-]{8,128}$/.test(key)) {
+    return jsonRpcResult(rpcId, managedAgentsErrorResult("invalidArgument", "Invalid creation idempotencyKey.", "never"));
+  }
+  const placementUnavailable = () => jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+    "Cannot confirm the original host for this creation key. Retry with the same key.", "safe"));
+
   const rawWorkspace = typeof args.workspace === "string" ? args.workspace : undefined;
   const parsedWorkspace = parseWorkspaceTarget(rawWorkspace, hosts);
 
@@ -1345,7 +1372,12 @@ async function handleFleetAgentsCreate(
       );
     }
   } else if (!target) {
-    target = await pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx, harness);
+    const prior = await createPlacement(ctx, accountId, clientId, { key });
+    if (prior === undefined) return placementUnavailable();
+    target = prior === null
+      ? await pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx, harness)
+      : hosts.find(host => host.hostId === prior) ?? null;
+    if (prior && !target) return placementUnavailable();
     if (!target) {
       return jsonRpcResult(
         rpcId,
@@ -1373,18 +1405,22 @@ async function handleFleetAgentsCreate(
   delete forwardedArgs.effort;
   delete forwardedArgs.thinkingLevel;
 
-  // New daemons fingerprint and confirm both settings during create. Never retry a failed
-  // native create through the legacy path, which would discard the conflict check.
-  let nativeSettings = false;
-  if (settings && !cloud && target.online) {
-    const properties = await hostCreateProperties(accountId, target.hostId, clientId, access, rpcId, ctx);
-    if (!properties) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
-      "Could not verify host creation capabilities. No agent was created.", "safe"));
-    nativeSettings = Object.hasOwn(properties, "model") && Object.hasOwn(properties, "thinkingLevel");
-    if (nativeSettings) {
-      if (settings.model) forwardedArgs.model = `${settings.model.provider}/${settings.model.id}`;
-      if (settings.thinkingLevel) forwardedArgs.thinkingLevel = settings.thinkingLevel;
+  // A second settings command cannot be reconciled with a replay of the host create key.
+  // Cloud fingerprints its own model string, but does not accept a thinking level.
+  if (settings && target.online) {
+    if (cloud && settings.thinkingLevel) return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported",
+      "Axo Cloud cannot confirm effort during creation. No agent was created.", "never"));
+    if (!cloud) {
+      const properties = await hostCreateProperties(accountId, target.hostId, clientId, access, rpcId, ctx);
+      if (!properties) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+        "Could not verify host creation capabilities. No agent was created.", "safe"));
+      if (!Object.hasOwn(properties, "model") || !Object.hasOwn(properties, "thinkingLevel")) {
+        return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported",
+          "Update this daemon to support model and effort at creation. No agent was created.", "never"));
+      }
     }
+    if (settings.model) forwardedArgs.model = `${settings.model.provider}/${settings.model.id}`;
+    if (settings.thinkingLevel) forwardedArgs.thinkingLevel = settings.thinkingLevel;
   }
   if (forwardedSessionId !== undefined) {
     forwardedArgs.sessionId = forwardedSessionId;
@@ -1392,6 +1428,16 @@ async function handleFleetAgentsCreate(
   if (!pinnedHost) {
     if (parsedWorkspace.workspace !== undefined) forwardedArgs.workspace = parsedWorkspace.workspace;
     else delete forwardedArgs.workspace;
+  }
+
+  if (target.online) {
+    const reserved = await createPlacement(ctx, accountId, clientId, { key, candidate: target.hostId });
+    if (!reserved) return placementUnavailable();
+    if (reserved !== target.hostId) {
+      if (!pinnedHost && parsedWorkspace.hostQuery === null && !forwardedSessionId) return placementUnavailable();
+      return jsonRpcResult(rpcId, managedAgentsErrorResult("idempotencyConflict",
+        "This creation key already belongs to another host.", "never"));
+    }
   }
 
   const response = await executeManagedAgentToolOnHost({
@@ -1444,17 +1490,7 @@ async function handleFleetAgentsCreate(
       }
     }
 
-    // Replays may already have a different model. Only configure fresh sessions.
-    let modelError = false;
     if (settings && typeof sc.created !== "boolean") throw new Error("Missing creation status");
-    if (settings && !nativeSettings && sc.created === true) {
-      const stub = ctx.exports.AxoHostDO.getByName(hostDOName(accountId, target.hostId)) as unknown as McpHostStub;
-      const saved = await stub.command("axo.remote.session.model.set", {
-        target: { hostId: target.hostId, hostGeneration: target.hostGeneration }, sessionId: rawSessionId,
-        ...settings,
-      }).catch(() => null);
-      modelError = !saved || "error" in saved || !isRecord(saved.result) || saved.result.saved !== true;
-    }
 
     if (targetProjectId) {
       const filed = await fileCreatedSessionInProject(projectsCtx, targetProjectId, {
@@ -1466,8 +1502,6 @@ async function handleFleetAgentsCreate(
         : { ...enriched, projectId: targetProjectId, projectFiled: false, projectError: filed.error };
     }
 
-    if (modelError) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
-      `Created ${fleetId} but could not confirm model or effort. Check this session before sending a prompt.`, "never"));
     return jsonRpcResult(rpcId, {
       ...result,
       content: [{ type: "text", text: JSON.stringify(enriched) }],
@@ -1932,7 +1966,8 @@ async function executeManagedAgentToolOnHost(input: {
     method: "tools/call",
     params: forwardedParams,
   };
-  const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
+  const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx,
+    toolName === "agents_create" && target.kind === CLOUD_HOST_KIND);
 
   if (keystoneEnabled) {
     const payload = extractHostToolPayload(outcome);
@@ -2402,12 +2437,13 @@ async function callHostMcp(
   frame: unknown,
   deadlineMs: number,
   ctx: ExecutionContext,
+  cloudCreate = false,
 ): Promise<HostCommandOutcome> {
   const hostStub = ctx.exports.AxoHostDO.getByName(
     hostDOName(accountId, hostId),
   ) as unknown as McpHostStub;
   try {
-    return await hostStub.mcpCall({ accountId, clientId, access, frame, deadlineMs });
+    return await hostStub.mcpCall({ accountId, clientId, access, frame, deadlineMs, cloudCreate });
   } catch {
     return { error: { code: -32005, message: "Host unreachable" } };
   }
