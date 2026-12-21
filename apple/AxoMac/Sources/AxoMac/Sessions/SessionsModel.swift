@@ -150,7 +150,9 @@ final class SessionsModel {
     guard let session = catalog.session(for: sessionID) else { return }
     SpotlightSessions.shared.recordOpened(session)
     Task {
-      if await TerminalFocus.bringForward(await attachedTerminals(sessionID)) {
+      if await TerminalFocus.bringForward(
+        await attachedTerminals(sessionID), sessionID: sessionID.rawValue)
+      {
         report(nil)
         return
       }

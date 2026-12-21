@@ -34,7 +34,12 @@ enum TerminalFocus {
 
   /// Activates the terminal of the most recently attached of `processes`; false if none has one
   /// (the caller opens a new terminal).
-  static func bringForward(_ processes: [pid_t]) async -> Bool {
+  ///
+  /// When `sessionID` is provided and no `axo.terminal.clients` process matched (for example,
+  /// a Codex session attached directly via `codex --remote`, which does not hold `attach.sock`),
+  /// scans same-user processes for a Rex block carrying `AXO_SESSION_ID == sessionID` across any
+  /// Rex session.
+  static func bringForward(_ processes: [pid_t], sessionID: String? = nil) async -> Bool {
     for process in processes.reversed() {
       if let blockID = environmentVariable("REX_BLOCK", of: process),
         !blockID.isEmpty,
@@ -49,7 +54,40 @@ enum TerminalFocus {
       app.unhide()
       if app.activate(from: .current, options: [.activateAllWindows]) { return true }
     }
+    if let sessionID, !sessionID.isEmpty {
+      for blockID in rexBlocks(forSession: sessionID).reversed() {
+        if await TerminalLauncher.focusRexBlock(blockID) {
+          return true
+        }
+      }
+    }
     return false
+  }
+
+  /// Finds `REX_BLOCK` values of same-user processes whose environment has
+  /// `AXO_SESSION_ID == sessionID`, regardless of which Rex session owns the block.
+  static func rexBlocks(forSession sessionID: String) -> [String] {
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(getuid())]
+    var size = 0
+    guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return [] }
+    let count = size / MemoryLayout<kinfo_proc>.stride
+    var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+    guard sysctl(&mib, u_int(mib.count), &procs, &size, nil, 0) == 0, size > 0 else { return [] }
+    let actualCount = size / MemoryLayout<kinfo_proc>.stride
+    var seen = Set<String>()
+    var blocks: [String] = []
+    for index in 0..<actualCount {
+      let pid = procs[index].kp_proc.p_pid
+      guard pid > 1, pid != getpid() else { continue }
+      guard let data = procArgs2(of: pid) else { continue }
+      guard parseEnvironmentVariable("AXO_SESSION_ID", fromProcArgs2: data) == sessionID,
+        let blockID = parseEnvironmentVariable("REX_BLOCK", fromProcArgs2: data),
+        !blockID.isEmpty,
+        seen.insert(blockID).inserted
+      else { continue }
+      blocks.append(blockID)
+    }
+    return blocks
   }
 
   /// A running app with a user interface, other than Axo itself.
@@ -71,6 +109,12 @@ enum TerminalFocus {
 
   /// Reads an environment variable from a same-user process via `KERN_PROCARGS2`.
   static func environmentVariable(_ name: String, of pid: pid_t) -> String? {
+    guard let buffer = procArgs2(of: pid) else { return nil }
+    return parseEnvironmentVariable(name, fromProcArgs2: buffer)
+  }
+
+  /// Reads raw `KERN_PROCARGS2` bytes for a same-user process.
+  private static func procArgs2(of pid: pid_t) -> Data? {
     guard pid > 1 else { return nil }
     var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
     var size = 0
@@ -83,7 +127,7 @@ enum TerminalFocus {
     if size < buffer.count {
       buffer.removeSubrange(size..<buffer.count)
     }
-    return parseEnvironmentVariable(name, fromProcArgs2: buffer)
+    return buffer
   }
 
   /// Parses `KERN_PROCARGS2` bytes (`argc`, `exec_path`, `\0` padding, `argv`, `envp`).
