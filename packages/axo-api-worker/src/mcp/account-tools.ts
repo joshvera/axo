@@ -1,8 +1,8 @@
 import { agentKindSchema, piModelRefSchema, projectModelSchema, supportsDraftModel, thinkingLevelSchema, type ProjectModel } from "@axo/protocol";
 import { agentSessions, agentSessionsTool } from "./agent-sessions";
 import { HarnessCapabilitySchema, IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
-import { CLOUD_HOST_KIND } from "../cloud-host";
-import { agentTextProperty } from "../mcp/agent-metadata";
+import { cloudHostId, CLOUD_HOST_KIND } from "../cloud-host";
+import { agentTextProperty, type CreatePlacement } from "../mcp/agent-metadata";
 import { hostIdSchema } from "@axo/protocol/v1";
 import { requireAccount, type AgentAccessLevel, type AuthExports } from "../auth/account-access";
 import { APP_ORIGIN, type AuthEnvironment } from "../auth/config";
@@ -195,6 +195,7 @@ type McpHostStub = {
   presence?(): Promise<{ online: boolean; hostGeneration: string | null }>;
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
   mcpCall(input: {
+    placement?: CreatePlacement;
     accountId: string;
     clientId: string;
     frame: unknown;
@@ -1227,6 +1228,24 @@ async function hostCreateProperties(accountId: string, hostId: string, clientId:
   return null;
 }
 
+// clientHosts initializes this account's cloud HostDO even when all physical hosts
+// are offline. Placement is internal RPC metadata, never a daemon or public MCP tool.
+async function createPlacement(ctx: ExecutionContext, accountId: string, clientId: string, placement: CreatePlacement) {
+  try {
+    const name = hostDOName(accountId, await cloudHostId(accountId));
+    const directory = ctx.exports.AxoHostDO.getByName(name) as unknown as McpHostStub;
+    const reply = await directory.mcpCall({ accountId, clientId, placement, frame: null, deadlineMs: 4_000 });
+    if ("result" in reply && isRecord(reply.result)) {
+      if (reply.result.placement === null && !placement.candidate) return null;
+      const host = hostIdSchema.safeParse(reply.result.placement);
+      if (host.success) return host.data;
+    }
+  } catch {
+    // An uncertain reservation cannot safely be bypassed by selecting another host.
+  }
+  return undefined;
+}
+
 async function handleFleetAgentsCreate(
   env: ManagedAgentsMcpEnv,
   body: JsonRpcRequest,
@@ -1295,6 +1314,13 @@ async function handleFleetAgentsCreate(
     "Specify a valid harness. Attaching to an existing session requires an explicit harness.", "never"));
   const harness = selected.data;
 
+  const key = args.idempotencyKey;
+  if (typeof key !== "string" || !/^[A-Za-z0-9_.:-]{8,128}$/.test(key)) {
+    return jsonRpcResult(rpcId, managedAgentsErrorResult("invalidArgument", "Invalid creation idempotencyKey.", "never"));
+  }
+  const placementUnavailable = () => jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+    "Cannot confirm the original host for this creation key. Retry with the same key.", "safe"));
+
   const rawWorkspace = typeof args.workspace === "string" ? args.workspace : undefined;
   const parsedWorkspace = parseWorkspaceTarget(rawWorkspace, hosts);
 
@@ -1345,7 +1371,12 @@ async function handleFleetAgentsCreate(
       );
     }
   } else if (!target) {
-    target = await pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx, harness);
+    const prior = await createPlacement(ctx, accountId, clientId, { key });
+    if (prior === undefined) return placementUnavailable();
+    target = prior === null
+      ? await pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx, harness)
+      : hosts.find(host => host.hostId === prior) ?? null;
+    if (prior && !target) return placementUnavailable();
     if (!target) {
       return jsonRpcResult(
         rpcId,
@@ -1396,6 +1427,16 @@ async function handleFleetAgentsCreate(
   if (!pinnedHost) {
     if (parsedWorkspace.workspace !== undefined) forwardedArgs.workspace = parsedWorkspace.workspace;
     else delete forwardedArgs.workspace;
+  }
+
+  if (target.online) {
+    const reserved = await createPlacement(ctx, accountId, clientId, { key, candidate: target.hostId });
+    if (!reserved) return placementUnavailable();
+    if (reserved !== target.hostId) {
+      if (!pinnedHost && parsedWorkspace.hostQuery === null && !forwardedSessionId) return placementUnavailable();
+      return jsonRpcResult(rpcId, managedAgentsErrorResult("idempotencyConflict",
+        "This creation key already belongs to another host.", "never"));
+    }
   }
 
   const response = await executeManagedAgentToolOnHost({

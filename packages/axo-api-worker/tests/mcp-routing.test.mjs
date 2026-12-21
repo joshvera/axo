@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EXTENSION_ID, ExtensionSettingsSchema } from "../../../mcp/managed-agents/schema/draft/schema.ts";
+import { cloudHostId } from "../src/cloud-host.ts";
+import { ManagedAgentMetadata } from "../src/mcp/agent-metadata.ts";
+import { sqlStorage } from "./sql-storage.ts";
 import { cloudMcpCall } from "../src/cloud-agent/mcp.ts";
 import { cloudRuntimeFixture } from "./cloud-runtime-fixture.ts";
 import { newSessionToken, formatSessionToken } from "../src/auth/session.ts";
@@ -9,7 +12,10 @@ import { callAccountTool, serveAccountManagedAgentsMcp, serveHostManagedAgentsMc
 const accountId = "00000000-0000-4000-8000-000000000001";
 const projectId = "00000000-0000-4000-8000-000000000002";
 
-function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true, native = true, sessionModel = { agent: "agy" }, createResult } = {}) {
+const directory = accountId + ":" + await cloudHostId(accountId);
+
+function fleet({ placementSql = sqlStorage(), alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true, native = true, sessionModel = { agent: "agy" }, createResult } = {}) {
+  const registry = new ManagedAgentMetadata(placementSql, () => [], () => {});
   const hosts = [
     { label: "alpha", hostKind: cloud ? "cloud" : "mac", hostId: "00000000-0000-4000-8000-000000000003" },
     { label: "beta", hostId: "00000000-0000-4000-8000-000000000004" },
@@ -26,6 +32,9 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   const exports = {
     AxoAccountManager: { getByName: () => manager },
     AxoHostDO: { getByName(name) {
+      if (name === directory) return {
+        mcpCall: input => registry.call(input, true, () => { throw new Error("Placement cannot reach a daemon"); }),
+      };
       const host = hosts.find(h => name === accountId + ":" + h.hostId);
       assert.ok(host);
       const catalog = host.label === "alpha" ? alpha : beta;
@@ -68,7 +77,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
       } };
     } },
   };
-  const create = args => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
+  const create = (args, clientId = "test-client") => callAccountTool({ accountId, clientId, sessionDigest: "test",
     name: "agents_create", args: { idempotencyKey: "create-child", ...args }, env: {}, exports, ctx: { exports } });
   const rpc = async (method, host, params) => {
     const request = new Request("https://test.invalid/mcp", {
@@ -333,4 +342,31 @@ test("project AGY replay preserves the native request without writing session se
   assert.deepEqual(requests, [{ idempotencyKey: "create-child", harness: "agy", workspace: "/tmp",
     model: "antigravity/gemini-helium", thinkingLevel: "medium" }]);
   assert.deepEqual(writes, []);
+});
+
+test("an ambiguous create stays on its original host after restart and harness drift", async () => {
+  const placementSql = sqlStorage();
+  const first = fleet({ placementSql, alpha: ["agy"], rejectCreate: true });
+  const args = { harness: "agy" };
+  assert.equal((await first.create(args)).isError, true);
+  assert.deepEqual(first.creates, [["alpha", "agy"]]);
+  const retry = fleet({ placementSql, alpha: ["pi"] });
+  await retry.create(args);
+  assert.deepEqual(retry.creates, [["alpha", "agy"]]);
+  const changed = await retry.create({ ...args, workspace: "file://beta/tmp" });
+  assert.equal(changed.structuredContent.error.code, "idempotencyConflict");
+  await retry.create(args, "different-client");
+  assert.deepEqual(retry.creates, [["alpha", "agy"], ["beta", "agy"]]);
+  const offline = fleet({ placementSql, alpha: "offline" });
+  assert.equal((await offline.create(args)).structuredContent.error.code, "agentUnavailable");
+  assert.deepEqual(offline.creates, []);
+});
+
+test("competing automatic placements never dispatch the same client key to two hosts", async () => {
+  const placementSql = sqlStorage();
+  const left = fleet({ placementSql, alpha: ["agy"] });
+  const right = fleet({ placementSql, alpha: ["pi"] });
+  const results = await Promise.all([left.create({ harness: "agy" }), right.create({ harness: "agy" })]);
+  assert.ok(results.some(result => !result.isError));
+  assert.equal(new Set([...left.creates, ...right.creates].map(([host]) => host)).size, 1);
 });
