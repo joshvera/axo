@@ -82,6 +82,7 @@ impl Entitlement {
 }
 
 pub struct Connection {
+    pub(super) ask: Option<crate::antigravity::permission::Ask>,
     group: ProcessGroup,
     child: Child,
     reader: BufReader<ChildStdout>,
@@ -147,6 +148,7 @@ impl Connection {
             reader,
             partial: vec![],
             options: Value::Null,
+            ask: None,
             #[cfg(test)]
             plan: None,
         })
@@ -204,7 +206,7 @@ impl Connection {
         .await
     }
 
-    async fn send(&mut self, frame: Value) -> io::Result<()> {
+    pub(super) async fn send(&mut self, frame: Value) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(&frame)?;
         if bytes.len() >= LIMIT {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -240,7 +242,7 @@ impl Connection {
             return Ok(false);
         };
         let reply = if method == "session/request_permission" {
-            json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+            crate::antigravity::permission::response(id, None)
         } else {
             json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
         };

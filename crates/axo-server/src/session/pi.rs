@@ -421,7 +421,27 @@ async fn launch_agy(
     let mut environment = session_agent_environment(&core, id);
     environment.push(("AXO_SESSION_ID", request.session_uuid.clone().into()));
     environment.push(("AXO_PANE_ID", request.pane_id.into()));
+    let questions = Arc::downgrade(&core);
     let launch = axo_agent::antigravity::Launch {
+        ask: Box::new(move |message| {
+            let questions = questions.clone();
+            Box::pin(async move {
+                use axo_protocol::elicitation::{Asker, ElicitationAction, TIMEOUT_MS};
+                let Some(core) = questions.upgrade() else {
+                    return ElicitationAction::Cancel;
+                };
+                core.questions
+                    .ask(
+                        core.as_ref(),
+                        id,
+                        &message,
+                        Asker::Agent,
+                        Duration::from_millis(TIMEOUT_MS),
+                    )
+                    .await
+                    .map_or(ElicitationAction::Cancel, |answer| answer.action)
+            })
+        }),
         header: axo_agent::transcript::PiHeader {
             session_id: request.session_uuid,
             timestamp: axo_agent::transcript::rfc3339_utc(request.created_at),

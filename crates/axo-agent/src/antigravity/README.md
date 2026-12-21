@@ -8,12 +8,16 @@ from 1.6.1 with matching ACP identity and protocol v1. Only 1.6.1 was probed.
 ## Managed Axo MCP
 
 Managed launches and reloads consult `agy mcp list` (tested with CLI 1.6.1).
-An enabled HTTP registration named `axo` at the exact relay MCP URL stays
-under AGY's default customizations. ACP supplies no duplicate. A disabled
-or conflicting entry stops launch. With no entry, ACP supplies the endpoint
-without headers. Neither HTTP capability nor a successful session proves
-OAuth or tool permission. Catalog probes and isolated turns omit default
-customizations and cannot establish managed MCP readiness.
+A disabled or conflicting `axo` entry stops launch. Both `session/new` and
+`session/load` explicitly supply the configured HTTP endpoint named `axo`
+with empty headers, even with a matching saved entry. AGY handles OAuth.
+Catalog probes and isolated turns cannot establish managed MCP readiness.
+
+During a managed prompt, an Axo MCP request with distinct `allow_once` and
+`reject_once` choices opens an Axo confirmation showing the tool and arguments.
+Accept and Decline select the respective opaque option IDs. Unsupported requests,
+withdrawal, expiry, cancellation and turn completion grant nothing. Only one
+request can wait at a time. The adapter never selects a persistent grant.
 
 For a separately authorized live check, use the same OS user and AGY profile
 as the managed app. In interactive AGY, check `/mcp` for `axo` and the
@@ -26,8 +30,8 @@ in [AGY's native UI](https://antigravity.google/docs/mcp/) and checks for
 Open a fresh managed Helium Medium session after setup. With explicit
 generation approval, request only `projects_get` for the assigned project
 and verify its ID, then check a normal close and reattach. Do not restart
-the daemon. If AGY asks ACP for permission the adapter cancels it. Stop
-and report that separately from authentication or missing tools. Never
+the daemon. Check the tool and project ID on each Axo confirmation before
+accepting. Decline a separate request and verify no tool result. Never
 grant blanket permission or replay an indeterminate turn.
 
 ## Opt-in single turn

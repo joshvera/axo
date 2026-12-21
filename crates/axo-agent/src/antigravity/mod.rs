@@ -1,5 +1,8 @@
 //! Native Antigravity ACP sessions.
 mod managed;
+mod permission;
+use crate::antigravity::permission::Permission;
+use axo_protocol::elicitation::ElicitationAction;
 pub use managed::{Launch, Session};
 #[cfg(test)]
 use single_turn::TurnError;
@@ -191,6 +194,7 @@ struct Turn {
 enum Input {
     Request(Option<crate::channel::Request>),
     Frame(Value),
+    Answer(ElicitationAction),
     Dispatch,
 }
 
@@ -210,6 +214,7 @@ async fn drive(
     use CommandResult::{Accepted, Rejected};
     use RejectReason::{Busy, Idle, Invalid};
     let mut active: Option<Turn> = None;
+    let mut permission: Option<Permission> = None;
     let mut dispatched = log
         .as_mut()
         .map(|log| std::mem::take(&mut log.seen))
@@ -219,10 +224,13 @@ async fn drive(
     let mut id = 2;
     loop {
         let deadline = active.as_ref().and_then(|t| t.cancelling);
+        let expiry = permission.as_ref().map(|p| p.deadline);
         let input = if active.is_none() && !queue.is_empty() {
             Input::Dispatch
         } else {
             tokio::select! {
+                // Process cancellation and buffered turn completion before a ready approval.
+                biased;
                 _ = async {
                     if let Some(at) = deadline {
                         tokio::time::sleep_until(at).await;
@@ -230,8 +238,19 @@ async fn drive(
                 }, if deadline.is_some() => {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "agy did not finish cancellation"));
                 }
+                _ = async {
+                    if let Some(at) = expiry {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if expiry.is_some() => Input::Answer(ElicitationAction::Cancel),
                 request = requests.0.recv() => Input::Request(request),
                 frame = connection.read() => Input::Frame(frame?),
+                action = async {
+                    match permission.as_mut() {
+                        Some(pending) => pending.answer.as_mut().await,
+                        None => std::future::pending().await,
+                    }
+                } => Input::Answer(action),
             }
         };
         match input {
@@ -358,6 +377,11 @@ async fn drive(
                     Action::Cancel | Action::Stop(_) => {
                         if let Some(turn) = active.as_mut() {
                             if turn.cancelling.is_none() {
+                                if let Some(pending) = permission.take() {
+                                    connection
+                                        .send(pending.response(ElicitationAction::Cancel))
+                                        .await?;
+                                }
                                 connection.cancel(session).await?;
                                 turn.cancelling =
                                     Some(tokio::time::Instant::now() + Duration::from_secs(10));
@@ -417,7 +441,32 @@ async fn drive(
                     break;
                 }
             }
+            Input::Answer(action) => {
+                let pending = permission.take().ok_or_else(wire::invalid)?;
+                connection.send(pending.response(action)).await?;
+            }
             Input::Frame(frame) => {
+                if frame["method"] == "session/request_permission"
+                    && active.as_ref().is_some_and(|t| t.cancelling.is_none())
+                    && let Some(ask) = &connection.ask
+                {
+                    if permission.as_ref().is_some_and(|p| p.id == frame["id"]) {
+                        return Err(wire::invalid());
+                    }
+                    if permission.is_none()
+                        && let Some(request) = Permission::request(&frame, session, ask)
+                    {
+                        permission = Some(request);
+                        continue;
+                    }
+                }
+                if frame.get("method").is_none()
+                    && let Some(pending) = permission.take()
+                {
+                    connection
+                        .send(pending.response(ElicitationAction::Cancel))
+                        .await?;
+                }
                 if connection.refuse(&frame).await? {
                     continue;
                 }
@@ -433,6 +482,11 @@ async fn drive(
     }
 
     requests.0.close();
+    if let Some(pending) = permission.take() {
+        connection
+            .send(pending.response(ElicitationAction::Cancel))
+            .await?;
+    }
     // No further commands can be admitted. Never overlap close with a prompt RPC.
     if let Some(turn) = active {
         let limit = tokio::time::Instant::now() + Duration::from_secs(2);
