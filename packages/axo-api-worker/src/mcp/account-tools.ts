@@ -1,6 +1,6 @@
 import type { ProjectModel } from "@axo/protocol";
 import { agentSessions, agentSessionsTool } from "./agent-sessions";
-import { IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
+import { HarnessCapabilitySchema, IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
 import { CLOUD_HOST_KIND } from "../cloud-host";
 import { agentTextProperty } from "../mcp/agent-metadata";
 import { hostIdSchema } from "@axo/protocol/v1";
@@ -187,15 +187,13 @@ function isAfterHostCursor(agent: Record<string, unknown>, hostCursor: string | 
   return sortTs < cursorTs || (sortTs === cursorTs && rawId < cursorId);
 }
 
-// Keep the legacy fallback for unprobed hosts. Only advertise agy and its deliveries from host discovery.
+// Only successful pre-catalog discovery qualifies for this routing fallback.
+// It is never evidence that a harness is installed.
+const LEGACY_HARNESSES = new Set(["pi", "codex", "opencode", "claude-code"]);
+const HostCatalog = HarnessCapabilitySchema.passthrough().array();
 const DEFAULT_MANAGED_AGENTS_CAPABILITIES = {
   version: EXTENSION_VERSION,
-  harnesses: [
-    { id: "pi", deliveries: ["turn", "steer", "followUp"], instructions: true },
-    { id: "codex", deliveries: ["turn", "steer", "followUp"], instructions: true },
-    { id: "opencode", deliveries: ["turn", "followUp"], instructions: true },
-    { id: "claude-code", deliveries: ["turn", "followUp"], instructions: true },
-  ],
+  harnesses: [],
   isolation: "workspace",
   workspaces: "path",
   delete: ["archive", "erase"],
@@ -558,7 +556,7 @@ export async function serveHostManagedAgentsMcp(
     const tools = fleetToolDefinitions().filter(tool => typeof tool.name === "string" && Object.hasOwn(PER_HOST_MANAGED_AGENT_ALLOWED_KEYS, tool.name));
     return jsonRpcResult(body.id, { tools });
   }
-  if ((!target.online || target.kind === CLOUD_HOST_KIND) && (body.method === "initialize" || body.method === "server/discover")) {
+  if (!target.online && (body.method === "initialize" || body.method === "server/discover")) {
     const settings = { ...DEFAULT_MANAGED_AGENTS_CAPABILITIES, sessions: true,
       ...(hasKeystone(env) ? { offlineQueue: true } : {}) };
     const extensions = { [EXTENSION_ID]: settings };
@@ -2012,18 +2010,47 @@ async function handleFleetTaskMethod(
 
 // ─── Capabilities, rewriting, and workspace URI parsing ──────────────────────
 
-function managedAgentsExtension(result: Record<string, unknown>): Record<string, unknown> | null {
-  const caps = result.capabilities;
-  if (!isRecord(caps)) return null;
-  let legacy: Record<string, unknown> | null = null;
+// Only an omitted catalog can participate in legacy routing. Reject malformed
+// extension maps instead of treating a bad response as an older host.
+function managedAgentsExtension(caps: Record<string, unknown>): Record<string, unknown> | null {
+  let legacy: Record<string, unknown> | undefined;
   for (const extensions of [caps.extensions, caps.experimental]) {
-    if (!isRecord(extensions)) continue;
+    if (extensions === undefined) continue;
+    if (!isRecord(extensions)) return null;
+    if (!Object.hasOwn(extensions, EXTENSION_ID)) continue;
     const extension = extensions[EXTENSION_ID];
-    if (!isRecord(extension)) continue;
+    if (!isRecord(extension)) return null;
     if (Object.hasOwn(extension, "harnesses")) return extension;
     legacy ??= extension;
   }
-  return legacy;
+  return legacy ?? {};
+}
+
+// Use the same host evidence for fleet advertisement and automatic placement.
+// A missing catalog is distinct from an explicit empty list or a failed probe.
+async function discoverManagedHosts(
+  accountId: string,
+  clientId: string,
+  access: AgentAccessLevel,
+  hosts: ResolvedHost[],
+  ctx: ExecutionContext,
+) {
+  const probes = await Promise.all(hosts.filter(host => host.online).map(async host => {
+    const outcome = await callHostMcp(
+      accountId, host.hostId, clientId, access,
+      { jsonrpc: "2.0", id: 1, method: "server/discover", params: {} },
+      4_000, ctx,
+    );
+    if ("error" in outcome || !isRecord(outcome.result) || !isRecord(outcome.result.response)) return null;
+    const resp = outcome.result.response;
+    if ("error" in resp || !isRecord(resp.result) || !isRecord(resp.result.capabilities)) return null;
+    const extension = managedAgentsExtension(resp.result.capabilities);
+    if (!extension) return null;
+    if (!Object.hasOwn(extension, "harnesses")) return { host, extension, catalog: undefined };
+    const catalog = HostCatalog.safeParse(extension.harnesses);
+    return catalog.success ? { host, extension, catalog: catalog.data } : null;
+  }));
+  return probes.filter(probe => probe !== null);
 }
 
 async function discoverFleetCapabilities(
@@ -2033,43 +2060,18 @@ async function discoverFleetCapabilities(
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
 ): Promise<Record<string, unknown>> {
-  const onlineHosts = hosts.filter((h) => h.online);
-  if (onlineHosts.length === 0) return { ...DEFAULT_MANAGED_AGENTS_CAPABILITIES };
-
-  const probes = await Promise.all(
-    onlineHosts.map(async (host) => {
-      const outcome = await callHostMcp(
-        accountId,
-        host.hostId,
-        clientId,
-        access,
-        { jsonrpc: "2.0", id: 1, method: "server/discover", params: {} },
-        4_000,
-        ctx,
-      );
-      if ("error" in outcome || !isRecord(outcome.result) || !isRecord(outcome.result.response)) return null;
-      const resp = outcome.result.response;
-      return isRecord(resp.result) ? managedAgentsExtension(resp.result) : null;
-    }),
-  );
-
-  const valid = probes.filter((p): p is Record<string, unknown> => p !== null);
-  if (valid.length === 0) return { ...DEFAULT_MANAGED_AGENTS_CAPABILITIES };
-
-  const harnessesById = new Map<string, Record<string, unknown>>();
-  for (const ext of valid) {
-    if (Array.isArray(ext.harnesses)) {
-      for (const h of ext.harnesses) {
-        if (isRecord(h) && typeof h.id === "string" && !harnessesById.has(h.id)) {
-          harnessesById.set(h.id, h);
-        }
-      }
+  const available = await discoverManagedHosts(accountId, clientId, access, hosts, ctx);
+  const harnesses = new Map<string, Record<string, unknown>>();
+  for (const { catalog } of available) {
+    for (const harness of catalog ?? []) {
+      // Keep the capabilities of the same first host automatic placement selects.
+      if (!harnesses.has(harness.id)) harnesses.set(harness.id, harness);
     }
   }
   return {
     ...DEFAULT_MANAGED_AGENTS_CAPABILITIES,
-    ...valid[0],
-    ...(harnessesById.size > 0 ? { harnesses: [...harnessesById.values()] } : {}),
+    ...available.find(probe => probe.catalog !== undefined)?.extension,
+    harnesses: [...harnesses.values()],
   };
 }
 
@@ -2080,38 +2082,12 @@ async function pickDefaultManagedAgentsHost(
   ctx: ExecutionContext,
   harness?: unknown,
 ): Promise<ResolvedHost | null> {
-  const onlineHosts = hosts.filter((h) => h.online);
-  if (onlineHosts.length === 0) return null;
-
-  // Probe before creation. Only a successful discovery can qualify for legacy routing.
-  const results = await Promise.all(
-    onlineHosts.map(async (host) => {
-      const outcome = await callHostMcp(
-        accountId,
-        host.hostId,
-        clientId,
-        "owned",
-        { jsonrpc: "2.0", id: 1, method: "server/discover", params: {} },
-        4_000,
-        ctx,
-      );
-      if ("error" in outcome || !isRecord(outcome.result) || !isRecord(outcome.result.response)) return null;
-      const resp = outcome.result.response;
-      if ("error" in resp || !isRecord(resp.result)) return null;
-      if (harness === undefined) return { host, legacy: false };
-      const harnesses = managedAgentsExtension(resp.result)?.harnesses;
-      if (harnesses === undefined) {
-        return DEFAULT_MANAGED_AGENTS_CAPABILITIES.harnesses.some(h => h.id === harness)
-          ? { host, legacy: true } : null;
-      }
-      if (!Array.isArray(harnesses) || !harnesses.some(h => isRecord(h) && h.id === harness)) return null;
-      return { host, legacy: false };
-    }),
-  );
-
-  return results.find(match => match && !match.legacy)?.host
-    ?? results.find(match => match?.legacy)?.host
-    ?? null;
+  const available = await discoverManagedHosts(accountId, clientId, "owned", hosts, ctx);
+  if (harness === undefined) return available[0]?.host ?? null;
+  const match = available.find(({ catalog }) => catalog?.some(entry => entry.id === harness));
+  if (match) return match.host;
+  if (typeof harness !== "string" || !LEGACY_HARNESSES.has(harness)) return null;
+  return available.find(({ catalog }) => catalog === undefined)?.host ?? null;
 }
 
 /**

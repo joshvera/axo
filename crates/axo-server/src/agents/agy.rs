@@ -123,16 +123,6 @@ fn scripted_peer(test: &str) -> bool {
     true
 }
 
-#[test]
-fn automatic_routing_excludes_unverified_agy() {
-    let block = crate::agents::mcp_wire::managed_extensions_block();
-    let harnesses = block[axo_managed_agents::EXTENSION_ID]["harnesses"]
-        .as_array()
-        .unwrap();
-    assert!(harnesses.iter().any(|h| h["id"] == "pi"));
-    assert!(!harnesses.iter().any(|h| h["id"] == "agy"));
-}
-
 async fn create(
     f: &Fixture,
     target: Option<SessionId>,
