@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { projectRequestSchema } from "../src/projects.ts";
-import { sessionMetadataSchema } from "../src/session-sync.ts";
+import { clientHelloResultSchema, clientHostHelloResultSchema, clientSessionsParamsSchema, sessionMetadataSchema } from "../src/session-sync.ts";
 
 const metadata = { name: null, emoji: null, folderName: null, hasAgent: true, createdAt: null, lastMessageAt: null, archived: false };
 test("session agent is reported explicitly and old metadata remains unknown", () => {
@@ -17,4 +17,15 @@ test("Antigravity project defaults use the host model", () => {
   assert.ok(projectRequestSchema.safeParse({ ...update, sessionModel: { agent: "agy" } }).success);
   assert.equal(projectRequestSchema.safeParse({ ...update, sessionModel: { agent: "agy", model } }).success, false);
   assert.ok(projectRequestSchema.safeParse({ ...update, sessionModel: { agent: "codex", model } }).success);
+});
+
+test("relayed, direct and live session listings preserve mixed agent identities and unknown metadata", () => {
+  const hostId = "00000000-0000-4000-8000-000000000001";
+  const sessions = ["pi", "agy", undefined].map((agent, index) => ({
+    hostId, sessionId: "00000000-0000-4000-8000-00000000000" + (index + 2),
+    metadata: agent ? { ...metadata, agent } : metadata, epoch: null, head: 0, status: null,
+  }));
+  assert.deepEqual(clientHelloResultSchema.parse({ hosts: [], sessions }).sessions, sessions);
+  assert.deepEqual(clientHostHelloResultSchema.parse({ online: true, hostGeneration: hostId, sessions }).sessions, sessions);
+  assert.deepEqual(clientSessionsParamsSchema.parse({ hostId, sessions }).sessions, sessions);
 });

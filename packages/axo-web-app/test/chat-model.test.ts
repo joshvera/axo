@@ -2356,6 +2356,37 @@ test("restart asks the Mac once and says Restarting until the agent is ready aga
   workbench.dispose();
 });
 
+test("Antigravity uses the host default for drafts and offers the active session catalog", async t => {
+  const account = new FakeAccount();
+  const model: PiModel = { provider: "test", id: "reasoner", name: "Reasoner", thinkingLevels: ["off", "high"] };
+  account.hello.sessions[0]!.metadata.agent = "agy";
+  account.answers.set("axo.remote.agents.list", { agents: ["agy"] });
+  account.answers.set("axo.remote.agents.models", { models: [model] });
+  account.answers.set("axo.remote.session.models", { models: [model] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  await workbench.refreshAvailableCodingAgents();
+  await workbench.loadDraftModels();
+  assert.equal(workbench.newChatAgent, "agy");
+  assert.equal(workbench.draftModels?.kind, "loaded");
+  assert.equal(workbench.chooseDraftModel(workbench.draftCatalogScope, model, "high"), false);
+  assert.equal(workbench.draftModelChoice, undefined);
+
+  workbench.selectChat(hostId, sid(1));
+  assert.equal(workbench.selectedSession?.agent, "agy");
+  await workbench.loadModels(sid(1));
+  assert.deepEqual(workbench.chat(sid(1)).models, { kind: "loaded", items: [model] });
+  const choice = { provider: model.provider, id: model.id };
+  assert.ok(await workbench.setModel(sid(1), { model: choice }));
+  assert.ok(await workbench.setModel(sid(1), { thinkingLevel: "high" }));
+  const writes = account.commands.filter(call => call.method === "axo.remote.session.model.set");
+  assert.deepEqual(writes.map(call => call.params), [
+    { target: { hostId, hostGeneration }, sessionId: sid(1), model: choice },
+    { target: { hostId, hostGeneration }, sessionId: sid(1), thinkingLevel: "high" },
+  ]);
+});
+
 test("what Pi runs comes with the chat's listing; its models and commands are read when their menus open", async () => {
   const account = new FakeAccount();
   account.hello.sessions = [clientSession(1, { metadata: { ...clientSession(1).metadata, pi: { model: opus, thinkingLevel: "high" } } })];
