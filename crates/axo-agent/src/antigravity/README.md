@@ -5,6 +5,31 @@ Unix-only prototype in `axo_agent::antigravity`. Call `discover(home)` (absolute
 for initialize-only capabilities. The provisional version gate accepts 1.x
 from 1.6.1 with matching ACP identity and protocol v1. Only 1.6.1 was probed.
 
+## Managed Axo MCP
+
+Managed launches and reloads consult `agy mcp list` (tested with CLI 1.6.1).
+An enabled HTTP registration named `axo` at the exact relay MCP URL stays
+under AGY's default customizations. ACP supplies no duplicate. A disabled
+or conflicting entry stops launch. With no entry, ACP supplies the endpoint
+without headers. Neither HTTP capability nor a successful session proves
+OAuth or tool permission. Catalog probes and isolated turns omit default
+customizations and cannot establish managed MCP readiness.
+
+For a separately authorized live check, use the same OS user and AGY profile
+as the managed app. In interactive AGY, check `/mcp` for `axo` and the
+intended endpoint. If missing, the owner can register it with
+`agy mcp add --type http axo https://axo.joshvera.dev/mcp` for production
+only. Never overwrite an existing entry. The owner completes Authenticate
+in [AGY's native UI](https://antigravity.google/docs/mcp/) and checks for
+`projects_get`. Keep authorization codes and tokens out of Axo.
+
+Open a fresh managed Helium Medium session after setup. With explicit
+generation approval, request only `projects_get` for the assigned project
+and verify its ID, then check a normal close and reattach. Do not restart
+the daemon. If AGY asks ACP for permission the adapter cancels it. Stop
+and report that separately from authentication or missing tools. Never
+grant blanket permission or replay an indeterminate turn.
+
 ## Opt-in single turn
 
 Use `antigravity::discover(home).await?.helium_medium(prompt).await` for one

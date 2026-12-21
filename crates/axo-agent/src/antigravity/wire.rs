@@ -348,12 +348,6 @@ impl Connection {
     ) -> io::Result<String> {
         let mut servers = vec![];
         if let Some(url) = url {
-            if caps["mcpCapabilities"]["http"] != true {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "managed agy requires HTTP MCP",
-                ));
-            }
             servers.push(json!({"type":"http","name":"axo","url":url,"headers":[]}));
         }
         let mut params =

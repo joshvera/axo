@@ -30,6 +30,67 @@ pub struct Session {
     log: Log,
 }
 
+// Ask the CLI for registration instead of parsing provider settings. It reports status
+// only. Even an enabled server may still require interactive authentication.
+async fn native_axo(
+    installed: &Installed,
+    cwd: &std::path::Path,
+    launch: &Launch,
+) -> io::Result<bool> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let mut child = tokio::process::Command::new(installed.executable())
+        .args(["mcp", "list"])
+        .current_dir(cwd)
+        .envs(launch.environment.iter().map(|(key, value)| (key, value)))
+        .env("PWD", cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    tokio::time::timeout(crate::discovery::VERSION_TIMEOUT, async {
+        // Never forward inventory lines, including unrelated command arguments.
+        const LIMIT: u64 = 256 * 1024;
+        let mut output = String::new();
+        let stdout = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        stdout.take(LIMIT).read_to_string(&mut output).await?;
+        if output.len() >= LIMIT as usize || !child.wait().await?.success() {
+            return Err(io::Error::other("agy MCP inventory unavailable"));
+        }
+        registration(&output, &launch.mcp_url)
+    })
+    .await?
+}
+
+fn registration(output: &str, endpoint: &str) -> io::Result<bool> {
+    if output.trim() == "No MCP servers configured." {
+        return Ok(false);
+    }
+    let mut lines = output.lines();
+    if !lines.next().unwrap_or_default().split_whitespace().eq([
+        "NAME",
+        "TYPE",
+        "STATUS",
+        "COMMAND/URL",
+    ]) {
+        return Err(io::Error::other("unrecognized agy MCP inventory"));
+    }
+    let mut found = false;
+    for line in lines {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("axo") {
+            if found || !fields.eq(["http", "enabled", endpoint]) {
+                return Err(io::Error::other(
+                    "check disabled or conflicting axo server in agy /mcp",
+                ));
+            }
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 impl Installed {
     pub async fn launch(
         &self,
@@ -37,6 +98,12 @@ impl Installed {
         register: impl FnOnce(u32) -> WhileRunning,
     ) -> io::Result<Session> {
         let cwd = launch.folder.canonicalize()?;
+        let native = native_axo(self, &cwd, &launch).await?;
+        if !native {
+            log::warn!(
+                "No native agy axo registration. ACP supplies the endpoint only. For OAuth, configure axo and authenticate interactively in agy /mcp before reopening the session."
+            );
+        }
         let log = Log::open(
             &launch.transcript,
             &launch.header,
@@ -46,12 +113,18 @@ impl Installed {
         let mut connection = Connection::spawn_with(self, &cwd, &launch.environment)?;
         let standing = register(connection.pid()?);
         let caps = connection.initialize(self.version).await?;
+        if caps["mcpCapabilities"]["http"] != true {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "managed agy requires HTTP MCP",
+            ));
+        }
         let id = connection
             .open(
                 &cwd,
                 launch.conversation.as_deref(),
                 &caps,
-                Some(&launch.mcp_url),
+                (!native).then_some(launch.mcp_url.as_str()),
             )
             .await?;
         if let Some((model, effort)) = &log.selected
