@@ -1928,10 +1928,15 @@ async function handleFleetTaskMethod(
 function managedAgentsExtension(result: Record<string, unknown>): Record<string, unknown> | null {
   const caps = result.capabilities;
   if (!isRecord(caps)) return null;
-  const extensions = isRecord(caps.extensions) ? caps.extensions : caps.experimental;
-  if (!isRecord(extensions)) return null;
-  const extension = extensions[EXTENSION_ID];
-  return isRecord(extension) ? extension : null;
+  let legacy: Record<string, unknown> | null = null;
+  for (const extensions of [caps.extensions, caps.experimental]) {
+    if (!isRecord(extensions)) continue;
+    const extension = extensions[EXTENSION_ID];
+    if (!isRecord(extension)) continue;
+    if (Object.hasOwn(extension, "harnesses")) return extension;
+    legacy ??= extension;
+  }
+  return legacy;
 }
 
 async function discoverFleetCapabilities(
@@ -1991,7 +1996,7 @@ async function pickDefaultManagedAgentsHost(
   const onlineHosts = hosts.filter((h) => h.online);
   if (onlineHosts.length === 0) return null;
 
-  // Read-only capability probe so we never send a side-effecting agents_create to an older axod.
+  // Probe before creation. Only a successful discovery can qualify for legacy routing.
   const results = await Promise.all(
     onlineHosts.map(async (host) => {
       const outcome = await callHostMcp(
@@ -2006,15 +2011,20 @@ async function pickDefaultManagedAgentsHost(
       if ("error" in outcome || !isRecord(outcome.result) || !isRecord(outcome.result.response)) return null;
       const resp = outcome.result.response;
       if ("error" in resp || !isRecord(resp.result)) return null;
-      if (harness !== undefined) {
-        const harnesses = managedAgentsExtension(resp.result)?.harnesses;
-        if (!Array.isArray(harnesses) || !harnesses.some(h => isRecord(h) && h.id === harness)) return null;
+      if (harness === undefined) return { host, legacy: false };
+      const harnesses = managedAgentsExtension(resp.result)?.harnesses;
+      if (harnesses === undefined) {
+        return DEFAULT_MANAGED_AGENTS_CAPABILITIES.harnesses.some(h => h.id === harness)
+          ? { host, legacy: true } : null;
       }
-      return host;
+      if (!Array.isArray(harnesses) || !harnesses.some(h => isRecord(h) && h.id === harness)) return null;
+      return { host, legacy: false };
     }),
   );
 
-  return results.find((h): h is ResolvedHost => h !== null) ?? null;
+  return results.find(match => match && !match.legacy)?.host
+    ?? results.find(match => match?.legacy)?.host
+    ?? null;
 }
 
 /**
