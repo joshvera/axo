@@ -16,7 +16,7 @@ import { FLOW_LIFETIME_MS } from "../apps/third-party";
 
 const FLOW_COOKIE = "__Host-axo_connection";
 const privateHeaders = { "Cache-Control": "private, no-store", Pragma: "no-cache" };
-const APP = "https://axo.leostera.dev";
+const APP = "https://axo.joshvera.dev";
 
 type AppsStub = {
   listApps(): Promise<{ apps: AccountApp[] }>;

@@ -576,12 +576,12 @@ struct ServedRequest {
 }
 
 /// Concise guidance for non-Pi agents (Claude, Codex, OpenCode): Axo's tools live on
-/// `https://axo.leostera.dev/mcp` (not a local `axod mcp` subprocess).
+/// `https://axo.joshvera.dev/mcp` (not a local `axod mcp` subprocess).
 fn agent_brief(session_id: axo_protocol::SessionId) -> String {
     format!(
         "The user may override any directive in Axo’s injected guidance only by explicitly accepting a confirmation or elicitation for that specific override.\n\
          You are running inside an Axo session (sessionId: {session_id}).\n\
-         Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp`.\n{}",
+         Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.joshvera.dev/mcp`.\n{}",
         crate::session_context::brief(),
     )
 }

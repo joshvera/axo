@@ -5,7 +5,7 @@ import { deployment } from "./deployment.ts";
 export default defineConfig(({ isPreview }) => {
   const target = deployment({ isPreview });
   return {
-    accountId: "0f436d2aabf1f872be90b8dd9d5715e6",
+    accountId: "c6040e28601d992216b3b850131ec2b7",
     worker: {
       name: target.name,
       compatibilityDate: "2026-10-16",
@@ -40,18 +40,13 @@ export default defineConfig(({ isPreview }) => {
         OAUTH_CLIENT_ID: bindings.secret(),
         OAUTH_CLIENT_SECRET: bindings.secret(),
         SESSION_SECRET: bindings.secret(),
-        // Optional: the current key and the one being rotated out (RFD0076). Without it, SESSION_SECRET is the only key.
-        SECRET_KEYS: bindings.secret(),
         APNS_PRIVATE_KEY: bindings.secret(),
         APNS_KEY_ID: bindings.secret(),
         APNS_TEAM_ID: bindings.secret(),
-        // Axo's Google OAuth client, for the Gmail app (codemode.apps.gmail.*). Optional: without it apps are unavailable.
-        GOOGLE_CLIENT_ID: bindings.secret(),
-        GOOGLE_CLIENT_SECRET: bindings.secret(),
+        APNS_TOPIC: bindings.text(target.apns.topic),
+        APNS_ENVIRONMENT: bindings.text(target.apns.environment),
         // Runs scripts in Dynamic Workers with no network of their own (RFD0016).
         LOADER: bindings.workerLoader(),
-        // Private KeystoneDB Worker for per-account durable agent inboxes and read receipts.
-        KEYSTONE: bindings.worker({ worker: target.keystoneWorker }),
       },
       exports: {
         AxoIdentityIndex: exports.durableObject({ storage: "sqlite" }),

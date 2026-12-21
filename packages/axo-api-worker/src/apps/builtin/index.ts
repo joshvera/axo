@@ -71,7 +71,7 @@ export { APP_DEFINITIONS, macCommand, toolsOf };
 
 /** Where a person adds an account to an app, or signs in to one again. */
 export function appPage(app: AppName): string {
-  return `https://axo.leostera.dev/app/settings/apps/${app}`;
+  return `https://axo.joshvera.dev/app/settings/apps/${app}`;
 }
 
 /**
@@ -1022,7 +1022,7 @@ export class BuiltinApps {
       let response: Response;
       try {
         // Some APIs (GitHub's) refuse a request without a User-Agent, and Workers send none of their own.
-        const sent = new Headers({ "User-Agent": "Axo (https://axo.leostera.dev)" });
+        const sent = new Headers({ "User-Agent": "Axo (https://axo.joshvera.dev)" });
         for (const [name, value] of Object.entries(headers)) {
           if (!authNames.has(name.toLowerCase()) && name.toLowerCase() !== "authorization") sent.set(name, value);
         }

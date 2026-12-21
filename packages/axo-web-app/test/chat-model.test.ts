@@ -15,7 +15,7 @@ import type { UploadAsset } from "../src/chat/assets.ts";
 import { safeFileName } from "../src/chat/assets.ts";
 import { appendTranscript, VoicePrompt, voiceMessages, waveformHeight, type DictationEngine } from "../src/chat/voice.ts";
 import { appsResults, changeQueue, clampWebviewHeight, QUEUE_CONFLICT, webviewDocument, webviewOpenUrl, type PiModel, type QueueRequest, type QueueSnapshot } from "@axo/protocol";
-import { assistantPath, oauthStart, parseRoute, parseSettingsRoute, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
+import { assistantPath, oauthStart, parseRoute, parseSettingsRoute, resolveApiBaseUrl, routePath, settingsPath, signInTarget, type SettingsRoute } from "../src/chat/route.ts";
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
@@ -3039,14 +3039,29 @@ test("mark all read: every chat is seen, and one active after now stays marked a
 test("a sign-in goes only to Axo's own pages, and to OAuth only through its start", () => {
   const here = "http://localhost:5173/app/settings/apps";
   assert.equal(signInTarget("/app/settings/apps/github?signedIn=apps.github", here)?.href, "http://localhost:5173/app/settings/apps/github?signedIn=apps.github");
-  assert.equal(signInTarget("https://axo.leostera.dev/api/v1/connections/oauth/start?flow=f", here)?.pathname, "/api/v1/connections/oauth/start");
-  for (const elsewhere of ["javascript:alert(1)//api/v1/connections/oauth/start", "https://evil.example/api/v1/connections/oauth/start", "//evil.example/x", "data:text/html,hi", "http://[::1"]) {
+  assert.equal(signInTarget("https://axo.joshvera.dev/api/v1/connections/oauth/start?flow=f", here)?.pathname, "/api/v1/connections/oauth/start");
+  for (const elsewhere of [
+    "javascript:alert(1)//api/v1/connections/oauth/start",
+    "https://axo.leostera.dev/api/v1/connections/oauth/start",
+    "https://evil.example/api/v1/connections/oauth/start",
+    "//evil.example/x",
+    "data:text/html,hi",
+    "http://[::1",
+  ]) {
     assert.equal(signInTarget(elsewhere, here), null, elsewhere);
   }
-  assert.ok(oauthStart("https://axo.leostera.dev/api/v1/connections/oauth/start?flow=f", here));
+  assert.ok(oauthStart("https://axo.joshvera.dev/api/v1/connections/oauth/start?flow=f", here));
   // The page that asks for a client is a page of Axo's, not an OAuth start.
-  assert.equal(oauthStart("https://axo.leostera.dev/app/settings/apps/mcp", here), null);
+  assert.equal(oauthStart("https://axo.joshvera.dev/app/settings/apps/mcp", here), null);
   assert.equal(oauthStart("https://evil.example/api/v1/connections/oauth/start", here), null);
+});
+
+test("resolveApiBaseUrl prefers explicit config, then current browser origin, then self-hosted origin", () => {
+  assert.equal(resolveApiBaseUrl("https://custom.example", "https://axo.joshvera.dev"), "https://custom.example");
+  assert.equal(resolveApiBaseUrl(undefined, "https://axo.joshvera.dev"), "https://axo.joshvera.dev");
+  assert.equal(resolveApiBaseUrl("", "http://localhost:5173"), "http://localhost:5173");
+  assert.equal(resolveApiBaseUrl(undefined, undefined), "https://axo.joshvera.dev");
+  assert.equal(resolveApiBaseUrl(undefined, "null"), "https://axo.joshvera.dev");
 });
 
 test("a tool's pictures: its result's own, and the image assets its output names", () => {

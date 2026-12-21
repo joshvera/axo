@@ -36,7 +36,7 @@ final class AssistantVoiceBridge {
           Self.canDeliver(committed: committedURL, current: webView.url) else { return .waiting }
     // Check again inside the page in case the URL changed between event loops.
     let result = try? await webView.callAsyncJavaScript("""
-      if (location.href !== "https://axo.leostera.dev/app/assistant?surface=bubble" ||
+      if (location.href !== "https://axo.joshvera.dev/app/assistant?surface=bubble" ||
           typeof window.axoAssistantVoice !== "function") return "waiting";
       return await window.axoAssistantVoice(id, text, wav);
       """, arguments: ["id": id.uuidString, "text": text, "wav": wav], in: nil, contentWorld: .page)

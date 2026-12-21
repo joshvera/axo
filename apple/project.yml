@@ -19,7 +19,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     OTHER_SWIFT_FLAGS: "$(inherited) -enable-upcoming-feature BareSlashRegexLiterals"
-    DEVELOPMENT_TEAM: RGH6S9S55G
+    DEVELOPMENT_TEAM: DHL68WWM97
 
 settingGroups:
   # Development installs set both values from config.json in tools/apple/build_mobile_app.py.
@@ -100,10 +100,8 @@ targets:
       groups: [Mobile]
       base:
         PRODUCT_NAME: *AxoMobileDevice
-        "CODE_SIGN_STYLE[sdk=iphoneos*]": Manual
-        "CODE_SIGN_IDENTITY[sdk=iphoneos*]": Apple Development
-        "PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]": Axo canonical mobile development
-        PRODUCT_BUNDLE_IDENTIFIER: dev.leostera.axo
+        "CODE_SIGN_STYLE[sdk=iphoneos*]": Automatic
+        PRODUCT_BUNDLE_IDENTIFIER: dev.joshvera.axo
         INFOPLIST_FILE: AxoMobile/Info.plist
         CODE_SIGN_ENTITLEMENTS: AxoMobile/AxoMobile.entitlements
         "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": AxoMobile/AxoMobile-device.entitlements
@@ -152,10 +150,8 @@ targets:
       groups: [Mobile]
       base:
         PRODUCT_NAME: *AxoWatchApp
-        "CODE_SIGN_STYLE[sdk=watchos*]": Manual
-        "CODE_SIGN_IDENTITY[sdk=watchos*]": Apple Development
-        "PROVISIONING_PROFILE_SPECIFIER[sdk=watchos*]": Axo canonical watch development
-        PRODUCT_BUNDLE_IDENTIFIER: dev.leostera.axo.watch
+        "CODE_SIGN_STYLE[sdk=watchos*]": Automatic
+        PRODUCT_BUNDLE_IDENTIFIER: dev.joshvera.axo.watch
         INFOPLIST_FILE: AxoWatch/Info.plist
         CODE_SIGN_ENTITLEMENTS: AxoWatch/AxoWatch.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -190,10 +186,8 @@ targets:
       groups: [Mobile]
       base:
         PRODUCT_NAME: *AxoWatchComplicationExtension
-        "CODE_SIGN_STYLE[sdk=watchos*]": Manual
-        "CODE_SIGN_IDENTITY[sdk=watchos*]": Apple Development
-        "PROVISIONING_PROFILE_SPECIFIER[sdk=watchos*]": Axo canonical complications development
-        PRODUCT_BUNDLE_IDENTIFIER: dev.leostera.axo.watch.complications
+        "CODE_SIGN_STYLE[sdk=watchos*]": Automatic
+        PRODUCT_BUNDLE_IDENTIFIER: dev.joshvera.axo.watch.complications
         INFOPLIST_FILE: AxoWatchComplication/Info.plist
         CODE_SIGN_ENTITLEMENTS: AxoWatchComplication/AxoWatchComplication.entitlements
         WATCHOS_DEPLOYMENT_TARGET: "11.0"
@@ -213,7 +207,7 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.leostera.axo.ui-tests
+        PRODUCT_BUNDLE_IDENTIFIER: dev.joshvera.axo.ui-tests
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"
         TEST_TARGET_NAME: AxoMobile
         GENERATE_INFOPLIST_FILE: YES

@@ -130,7 +130,7 @@ public struct CompanionAccountClient: Sendable {
   public init(session: URLSession = .shared) { self.session = session }
 
   public func account(using credential: CompanionSession) async throws -> CompanionAccount {
-    var request = URLRequest(url: URL(string: "https://axo.leostera.dev/api/auth/me")!)
+    var request = URLRequest(url: URL(string: "https://axo.joshvera.dev/api/auth/me")!)
     request.setValue("Bearer \(credential.token)", forHTTPHeaderField: "Authorization")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.httpShouldHandleCookies = false

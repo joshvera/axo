@@ -7,7 +7,7 @@ import Foundation
 /// opts in (tests against a local Worker), so nothing downstream re-checks the scheme before
 /// sending a session token.
 public struct RelayEndpoint: Equatable, Sendable {
-  public static let production = RelayEndpoint(origin: URL(string: "https://axo.leostera.dev")!)!
+  public static let production = RelayEndpoint(origin: URL(string: "https://axo.joshvera.dev")!)!
 
   public let origin: URL
 

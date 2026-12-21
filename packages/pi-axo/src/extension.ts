@@ -82,7 +82,7 @@ export async function installAxoPiExtension(pi: ExtensionAPI, config: AxoPiExten
   pi.on("before_agent_start", event => {
     event.systemPromptOptions.sections.axo = [
       `You are running inside an Axo session (sessionId: ${config.axoSessionId}).`,
-      "Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp` (available via mcpfs `servers/axo/` when mounted).",
+      "Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.joshvera.dev/mcp` (available via mcpfs `servers/axo/` when mounted).",
       "Keep this session's title and emoji concise and representative using `agents_update` when starting or when the focus changes materially.",
     ].join("\n");
   });

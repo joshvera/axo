@@ -95,7 +95,15 @@ export function settingsPath(base: string, route: SettingsRoute): string {
 }
 
 /** Where Axo's own pages are: this page's origin, and Axo's, which the cloud names in the links it makes. */
-const AXO_ORIGIN = "https://axo.leostera.dev";
+export const AXO_ORIGIN = "https://axo.joshvera.dev";
+
+/** Resolves the API/WebSocket base URL: explicit env override, else current browser origin, else self-hosted default. */
+export function resolveApiBaseUrl(configured?: string, locationOrigin?: string): string {
+  const trimmed = configured?.trim();
+  if (trimmed) return trimmed;
+  if (locationOrigin && /^https?:\/\//i.test(locationOrigin)) return locationOrigin;
+  return AXO_ORIGIN;
+}
 
 /**
  * A sign-in link the cloud handed back, as a URL to go to: only one of Axo's own pages, resolved

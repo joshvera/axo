@@ -11,7 +11,7 @@
   <key>CFBundleVersion</key>
   <string>$(CURRENT_PROJECT_VERSION)</string>
   <key>WKCompanionAppBundleIdentifier</key>
-  <string>dev.leostera.axo</string>
+  <string>dev.joshvera.axo</string>
   <key>CFBundleExecutable</key>
   <string>$(EXECUTABLE_NAME)</string>
   <key>CFBundleIdentifier</key>

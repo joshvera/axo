@@ -27,7 +27,7 @@ import {
 
 type Api = { Bindings: Env };
 const app = new Hono<Api>();
-const APP_ORIGIN = "https://axo.leostera.dev";
+const APP_ORIGIN = "https://axo.joshvera.dev";
 const CORS_METHODS = "GET, POST, OPTIONS";
 const CORS_HEADERS = "Content-Type";
 

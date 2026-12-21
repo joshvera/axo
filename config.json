@@ -6,7 +6,7 @@
     "axod": 141
   },
   "apple": {
-    "team": "RGH6S9S55G",
+    "team": "DHL68WWM97",
     "macos_min": "14.0",
     "ios_min": "18.0",
     "watchos_min": "11.0",
@@ -15,8 +15,8 @@
       "mac_ui_tests": "dev.leostera.axo.ui-tests",
       "mac_visual_tests": "dev.leostera.axo.vt",
       "mac_mascot_tests": "dev.leostera.axo.mascot-tests",
-      "phone": "dev.leostera.axo",
-      "watch": "dev.leostera.axo.watch"
+      "phone": "dev.joshvera.axo",
+      "watch": "dev.joshvera.axo.watch"
     },
     "phone_profile": "Axo canonical mobile development",
     "watch_profile": "Axo canonical watch development",
@@ -31,6 +31,6 @@
   },
   "publish": {
     "bucket": "axo-cdn",
-    "url": "https://axo.leostera.dev/cdn/latest.json"
+    "url": "https://axo.joshvera.dev/cdn/latest.json"
   }
 }

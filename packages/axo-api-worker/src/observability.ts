@@ -6,6 +6,16 @@ export function clientKind(clientId: string): ClientKind {
   return clientId.startsWith("host-") ? "peer" : clientId.startsWith("ios-") ? "phone" : clientId.startsWith("watch-") ? "watch" : "web";
 }
 
+export type McpLoggedProtocolVersion =
+  | "2026-07-28"
+  | "2025-11-25"
+  | "2025-06-18"
+  | "2025-03-26"
+  | "2024-11-05"
+  | "2024-10-07"
+  | "other"
+  | "none";
+
 // Deliberately excludes identity, URLs, credentials, payloads, paths and arbitrary error text.
 type ApiEvent =
   | { event: "host_registered" }
@@ -39,7 +49,9 @@ type ApiEvent =
   /** One `axo.apps.*` call the account answered; `outcome` is "result" or the error code. */
   | { event: "apps_call"; method: string; outcome: string; durationMs: number }
   /** OTP supervision lifecycle signal dispatched from a worker agent to a supervisor agent. */
-  | { event: "supervision_signal"; kind: "completed" | "blocked" | "failed"; outcome: "delivered" | "queued" | "offline" | "error" };
+  | { event: "supervision_signal"; kind: "completed" | "blocked" | "failed"; outcome: "delivered" | "queued" | "offline" | "error" }
+  /** Account-wide MCP RPC outcome; never logs request/response bodies, arguments, or credentials. */
+  | { event: "mcp_rpc"; method: string; profile: string; protocolVersion?: string; requestedVersion?: McpLoggedProtocolVersion; outcome: "ok" | "rpc_error" | "accepted"; rpcCode?: number };
 
 export function recordApiEvent(event: ApiEvent): void {
   console.info(JSON.stringify(event));

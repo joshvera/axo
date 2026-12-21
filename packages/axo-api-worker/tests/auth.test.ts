@@ -86,7 +86,7 @@ test("starting sign-in sends the person to Cloudflare with PKCE, a sealed state 
   assert.equal(location.searchParams.get("client_id"), "test-client");
   assert.equal(location.searchParams.get("response_type"), "code");
   assert.equal(location.searchParams.get("scope"), "user-details.read");
-  assert.equal(location.searchParams.get("redirect_uri"), "https://axo.leostera.dev/api/auth/cloudflare/callback");
+  assert.equal(location.searchParams.get("redirect_uri"), "https://axo.joshvera.dev/api/auth/cloudflare/callback");
   assert.equal(location.searchParams.get("code_challenge_method"), "S256");
   assert.match(location.searchParams.get("code_challenge")!, /^[A-Za-z0-9_-]{43}$/);
   assert.ok(location.searchParams.get("state")!.startsWith("v1."), "state is sealed, not guessable or forgeable");

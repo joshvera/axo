@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ApnsInformationNotice, apnsDestinationSchema, type ApnsProvider } from "./apns";
+import { ApnsInformationNotice, apnsDestinationSchemaFor, type ApnsProvider, type ApnsScope } from "./apns";
 import { notifyInputSchema } from "./content";
 import type { PushRegistrationRow } from "./registry";
 import { recordApiEvent } from "../observability";
@@ -13,6 +13,7 @@ type Dependencies = {
   liveSession(accountId: string, digest: string): Promise<boolean>;
   provider(): Promise<ApnsProvider>;
   current(row: PushRegistrationRow): boolean;
+  scope(): ApnsScope;
 };
 const RETENTION_MS = 7 * 24 * 60 * 60_000;
 
@@ -109,7 +110,8 @@ export class InformationNotifications {
       return true;
     });
     if (!claimed) return null;
-    const result = await provider.send(apnsDestinationSchema.parse({ topic: "dev.leostera.axo", environment: "sandbox", token: row.token }),
+    const scope = this.deps.scope();
+    const result = await provider.send(apnsDestinationSchemaFor(scope).parse({ topic: scope.topic, environment: scope.environment, token: row.token }),
       new ApnsInformationNotice({ accountId: notice.account_id, hostId: notice.host_id, sessionId: notice.session_id, requestId: notice.id },
         notice.expires_at, { title: notice.title, message: notice.message }, row.previews === 1));
     recordApiEvent({ event: "request_push", outcome: result.kind });

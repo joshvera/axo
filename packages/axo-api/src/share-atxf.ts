@@ -42,7 +42,7 @@ function imageContent(shareId: string, message: Message): Json[] {
   return message.images.map(image => ({
     type: "image",
     mediaType: image.mimeType,
-    uri: `https://axo.leostera.dev/api/public-sessions/${encodeURIComponent(shareId)}/images/${image.asset.slice(7)}`,
+    uri: `https://axo.joshvera.dev/api/public-sessions/${encodeURIComponent(shareId)}/images/${image.asset.slice(7)}`,
   }));
 }
 
@@ -52,7 +52,7 @@ function videoContent(shareId: string, message: Message): Json[] {
     type: "resource",
     name: video.name,
     mediaType: video.mimeType,
-    uri: `https://axo.leostera.dev/api/public-sessions/${encodeURIComponent(shareId)}/videos/${video.asset.slice(7)}`,
+    uri: `https://axo.joshvera.dev/api/public-sessions/${encodeURIComponent(shareId)}/videos/${video.asset.slice(7)}`,
   }));
 }
 

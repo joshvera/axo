@@ -13,7 +13,7 @@ export { Peer } from "../testing/client";
 export const root = fileURLToPath(new URL("../../../", import.meta.url));
 export const testSessionSecret = "isolated-axo-test-session-secret-at-least-32-bytes";
 
-export const APP_ORIGIN = "https://axo.leostera.dev";
+export const APP_ORIGIN = "https://axo.joshvera.dev";
 
 export type AccountSession = {
   accountId: string;
@@ -153,7 +153,7 @@ export class Provider {
       const verifier = form.get("code_verifier") ?? "";
       if (request.headers.get("authorization") !== expected || !grant || grant.used
         || form.get("grant_type") !== "authorization_code"
-        || form.get("redirect_uri") !== "https://axo.leostera.dev/api/auth/cloudflare/callback"
+        || form.get("redirect_uri") !== "https://axo.joshvera.dev/api/auth/cloudflare/callback"
         || sha256(verifier) !== grant.challenge) return json({ error: "invalid_grant" }, 400);
       grant.used = true;
       const accessToken = randomBytes(16).toString("hex");

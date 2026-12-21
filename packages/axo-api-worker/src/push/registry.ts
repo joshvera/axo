@@ -2,8 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 import { InformationNotifications, type NoticeOwner } from "./notices";
 import { recordApiEvent } from "../observability";
 import { z } from "zod";
-import { ApnsProvider, ApnsRequestNotice, ApnsRequestResolution, apnsDestinationSchema, type ApnsResult } from "./apns";
-import { pushRegistrationSchema, type PushOwner, type PushRegistrationResult } from "./registration";
+import { ApnsProvider, ApnsRequestNotice, ApnsRequestResolution, apnsDestinationSchemaFor, resolveApnsScope, type ApnsResult, type ApnsScope } from "./apns";
+import { pushRegistrationSchemaFor, type PushOwner, type PushRegistrationResult } from "./registration";
 import { hostDOName } from "../host-do";
 
 const routeSchema = z.strictObject({ accountId: z.uuid(), hostId: z.uuid(), sessionId: z.uuid(), requestId: z.uuid(), expiresAt: z.number().int().positive() });
@@ -37,7 +37,7 @@ export class AxoPushRegistry extends DurableObject<Env> {
     this.notices = new InformationNotifications(ctx.storage, {
       activeHost: (accountId, hostId) => this.ctx.exports.AxoAccountDirectory.getByName(accountId).isPushHostActive(hostId),
       liveSession: (accountId, digest) => this.ctx.exports.AxoAccountDirectory.getByName(accountId).verifyPushSession(digest, Date.now()),
-      provider: () => this.getProvider(), current: row => this.current(row),
+      provider: () => this.getProvider(), current: row => this.current(row), scope: () => this.apnsScope(),
     });
     ctx.blockConcurrencyWhile(() => this.notices.schedule());
   }
@@ -50,7 +50,7 @@ export class AxoPushRegistry extends DurableObject<Env> {
   async alarm(): Promise<void> { await this.notices.alarm(); }
 
   async register(owner: PushOwner, input: unknown): Promise<PushRegistrationResult> {
-    const parsed = pushRegistrationSchema.safeParse(input);
+    const parsed = pushRegistrationSchemaFor(this.apnsScope()).safeParse(input);
     if (!parsed.success || !z.uuid().safeParse(owner.accountId).success) return "conflict";
     // Recheck the native session in the owning actor, not merely the earlier HTTP admission.
     const account = this.ctx.exports.AxoAccountDirectory.getByName(owner.accountId);
@@ -119,8 +119,9 @@ export class AxoPushRegistry extends DurableObject<Env> {
       if (!await account.isPushHostActive(route.hostId) || !this.current(row)) continue;
       const { expiresAt, ...routing } = route;
       const notice = new ApnsRequestResolution(routing, expiresAt);
-      const result = await provider.send(apnsDestinationSchema.parse({
-        topic: "dev.leostera.axo", environment: "sandbox", token: row.token,
+      const scope = this.apnsScope();
+      const result = await provider.send(apnsDestinationSchemaFor(scope).parse({
+        topic: scope.topic, environment: scope.environment, token: row.token,
       }), notice);
       this.invalidate(row, result);
       // Unlike answers/alerts, repeating a retraction is safe after transport uncertainty.
@@ -167,7 +168,8 @@ export class AxoPushRegistry extends DurableObject<Env> {
       return true;
     });
     if (!claimed) return null;
-    const destination = apnsDestinationSchema.parse({ topic: "dev.leostera.axo", environment: "sandbox", token: row.token });
+    const scope = this.apnsScope();
+    const destination = apnsDestinationSchemaFor(scope).parse({ topic: scope.topic, environment: scope.environment, token: row.token });
     const result = await provider.send(destination, notice);
     recordApiEvent({ event: "request_push", outcome: result.kind });
     const retry = result.kind === "deferred" && result.notBefore < route.expiresAt ? result.notBefore : null;
@@ -195,9 +197,14 @@ export class AxoPushRegistry extends DurableObject<Env> {
       row.installation_id, row.revision, row.token);
   }
 
+  private apnsScope(): ApnsScope {
+    return resolveApnsScope(this.env);
+  }
+
   private getProvider(): Promise<ApnsProvider> {
+    const scope = this.apnsScope();
     this.provider ??= ApnsProvider.create({ teamId: this.env.APNS_TEAM_ID!, keyId: this.env.APNS_KEY_ID!,
-      privateKey: this.env.APNS_PRIVATE_KEY!, environment: "sandbox", topics: ["dev.leostera.axo"] })
+      privateKey: this.env.APNS_PRIVATE_KEY!, environment: scope.environment, topics: [scope.topic] })
       .catch(() => { this.provider = undefined; throw new Error("Push provider unavailable"); });
     return this.provider;
   }

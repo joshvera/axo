@@ -1,5 +1,6 @@
 import { authExports, json, requireAccount } from "../auth/account-access";
-import { pushRegistrationSchema } from "../push/registration";
+import { resolveApnsScope } from "../push/apns";
+import { pushRegistrationSchemaFor } from "../push/registration";
 import { deviceProofSchema, sealedSchema } from "@axo/protocol";
 import { hostDOName } from "../host-do";
 import { z } from "zod";
@@ -11,7 +12,7 @@ export async function registerPush(request: Request, env: Env, ctx: ExecutionCon
   if (caller instanceof Response) return caller;
   if (caller.via !== "bearer") return json({ error: "Native sign-in required" }, 403);
   const body = await boundedBody(request);
-  const parsed = pushRegistrationSchema.safeParse(body);
+  const parsed = pushRegistrationSchemaFor(resolveApnsScope(env)).safeParse(body);
   if (!parsed.success) return json({ error: "Invalid notification registration" }, 400);
   const result = await ctx.exports.AxoPushRegistry.getByName("sandbox-v1").register({
     accountId: caller.accountId, sessionDigest: caller.sessionDigest, expiresAt: caller.expiresAt,

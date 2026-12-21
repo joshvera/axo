@@ -5,7 +5,7 @@ use std::io;
 use url::{Host, Url};
 
 /// The production relay. Builds can point elsewhere with `--relay-url` / `AXO_RELAY_URL`.
-pub const DEFAULT_RELAY_URL: &str = "https://axo.leostera.dev";
+pub const DEFAULT_RELAY_URL: &str = "https://axo.joshvera.dev";
 
 /// The relay's origin, parsed. Remote relays must use TLS; plain `http`/`ws` is accepted only
 /// for a loopback relay, which never leaves the machine (isolated tests and local Workers).

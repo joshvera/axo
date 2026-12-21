@@ -10,7 +10,7 @@ public struct AgentPage: Equatable, Sendable {
   public let byteCount: Int
 
   public var asset: String { "sha256:\(hex)" }
-  public var openURL: URL { URL(string: "https://axo.leostera.dev/w/\(hex)")! }
+  public var openURL: URL { URL(string: "https://axo.joshvera.dev/w/\(hex)")! }
 
   public static func parse(_ value: JSONValue?) -> AgentPage? {
     guard value?["webview"]?.numberValue == 1,

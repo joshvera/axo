@@ -1,7 +1,7 @@
 import { Keyring } from "./keys";
 
 /** The web app's origin: where sign-in returns to, and the only origin a cookie may act from. */
-export const APP_ORIGIN = "https://axo.leostera.dev";
+export const APP_ORIGIN = "https://axo.joshvera.dev";
 
 /** What the Worker needs to run sign-in. */
 export type AuthEnvironment = {

@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { apnsDestinationSchema } from "./apns";
+import {
+  DEFAULT_APNS_ENVIRONMENT,
+  DEFAULT_APNS_TOPIC,
+  apnsDestinationSchemaFor,
+  type ApnsScope,
+} from "./apns";
 
 const installation = {
   installationId: z.uuid(),
@@ -7,11 +12,22 @@ const installation = {
 };
 
 /** A durable device-local revision fences late registration, rotation and sign-out requests. */
-export const pushRegistrationSchema = z.discriminatedUnion("action", [
-  z.strictObject({ ...installation, action: z.literal("enable"), previews: z.enum(["generic", "message"]).default("generic"), destination: apnsDestinationSchema
-    .refine(value => value.topic === "dev.leostera.axo" && value.environment === "sandbox") }),
-  z.strictObject({ ...installation, action: z.literal("disable") }),
-]);
+export function pushRegistrationSchemaFor(scope: ApnsScope) {
+  return z.discriminatedUnion("action", [
+    z.strictObject({
+      ...installation,
+      action: z.literal("enable"),
+      previews: z.enum(["generic", "message"]).default("generic"),
+      destination: apnsDestinationSchemaFor(scope),
+    }),
+    z.strictObject({ ...installation, action: z.literal("disable") }),
+  ]);
+}
+
+export const pushRegistrationSchema = pushRegistrationSchemaFor({
+  topic: DEFAULT_APNS_TOPIC,
+  environment: DEFAULT_APNS_ENVIRONMENT,
+});
 export type PushRegistration = z.infer<typeof pushRegistrationSchema>;
 export type PushOwner = { accountId: string; sessionDigest: string; expiresAt: number };
 export type PushRegistrationResult = "saved" | "stale" | "conflict" | "limited";

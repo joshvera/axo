@@ -44,7 +44,7 @@ final class MobilePush: NSObject, UNUserNotificationCenterDelegate {
     #if targetEnvironment(simulator)
       return false
     #else
-      return Bundle.main.bundleIdentifier == "dev.leostera.axo"
+      return Bundle.main.bundleIdentifier == "dev.joshvera.axo"
         && Bundle.main.object(forInfoDictionaryKey: "AXOPushEnvironment") as? String == "sandbox"
         && !EnclaveProbeRuntime.requestsDestinationGate(role: .mobile)
     #endif
@@ -175,8 +175,17 @@ final class MobilePush: NSObject, UNUserNotificationCenterDelegate {
     defaults.set(revision, forKey: "push.revision.v1")
     let previews = richPreviews
     do {
+      let topic = Bundle.main.bundleIdentifier ?? "dev.joshvera.axo"
+      let environment = Bundle.main.object(forInfoDictionaryKey: "AXOPushEnvironment") as? String ?? "sandbox"
       try await AccountClient(endpoint: endpoint, tokens: StaticSessionToken(session))
-        .setRequestNotifications(installationID: installation, revision: revision, deviceToken: token, richPreviews: previews)
+        .setRequestNotifications(
+          installationID: installation,
+          revision: revision,
+          deviceToken: token,
+          richPreviews: previews,
+          topic: topic,
+          environment: environment
+        )
       lastSubmitted = token
       submittedSession = session
       submittedPreviews = previews

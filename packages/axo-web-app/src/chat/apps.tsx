@@ -3,7 +3,7 @@ import { appDeviceSignInSchema, appLinkSchema, appMacSignInSchema, appPhoneSignI
 import QRCode from "qrcode";
 import { Icon } from "./icons.tsx";
 import { relativeTime } from "./message-views.tsx";
-import { oauthStart, signInTarget, type SettingsRoute } from "./route.ts";
+import { oauthStart, resolveApiBaseUrl, signInTarget, type SettingsRoute } from "./route.ts";
 import { KNOWN_SERVERS, knownServerOf, type KnownServer } from "./servers.ts";
 import calendarLogo from "./logos/calendar.svg";
 import chatgptLogo from "./logos/chatgpt.svg";
@@ -991,7 +991,7 @@ function ServerClient({ name, busy, actions, consoleUrl }: { name: string; busy:
         <button className="grouped-row" disabled={busy} type="submit">Save and sign in</button>
       </form>
       <p className="sheet-note">
-        This server needs an OAuth app you create{consoleUrl ? <> at <a href={consoleUrl} target="_blank" rel="noreferrer">{host(consoleUrl)}</a></> : " with its provider"}, with redirect URI https://axo.leostera.dev/api/v1/connections/oauth/callback.
+        This server needs an OAuth app you create{consoleUrl ? <> at <a href={consoleUrl} target="_blank" rel="noreferrer">{host(consoleUrl)}</a></> : " with its provider"}, with redirect URI {resolveApiBaseUrl(import.meta.env.VITE_AXO_API_BASE_URL, typeof window !== "undefined" ? window.location.origin : undefined)}/api/v1/connections/oauth/callback.
       </p>
     </>
   );

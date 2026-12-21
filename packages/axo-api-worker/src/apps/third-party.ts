@@ -6,7 +6,7 @@ import { callTool, initialize, listTools, McpAuthRequired, McpError, toolOutput,
 
 /** How a tool's "401" is recorded as the connection's last error; a working call clears it. */
 const REFUSED_UPSTREAM = "its tools answered Unauthorized";
-const SERVERS_PAGE = "https://axo.leostera.dev/app/settings/apps/mcp";
+const SERVERS_PAGE = "https://axo.joshvera.dev/app/settings/apps/mcp";
 import { findSiteIcon } from "./site-icon";
 import {
   authorizationUrl,
@@ -468,7 +468,7 @@ export class ThirdPartyApps {
 
 /** Where a person starts signing in: Axo's own page, which checks they are signed in to the account. */
 export function startUrl(nonce: string | null): string {
-  return nonce ? `https://axo.leostera.dev/api/v1/connections/oauth/start?flow=${nonce}` : "https://axo.leostera.dev/app/settings/apps/mcp";
+  return nonce ? `https://axo.joshvera.dev/api/v1/connections/oauth/start?flow=${nonce}` : "https://axo.joshvera.dev/app/settings/apps/mcp";
 }
 
 /** An upstream tool name as a JavaScript-safe identifier. */

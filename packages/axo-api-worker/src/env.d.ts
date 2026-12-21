@@ -22,8 +22,12 @@ interface Env {
   APNS_PRIVATE_KEY?: string;
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
-  GOOGLE_CLIENT_ID: string;
-  GOOGLE_CLIENT_SECRET: string;
+  /** iOS bundle identifier used as the APNs topic (defaults to `dev.leostera.axo`). */
+  APNS_TOPIC?: string;
+  /** APNs environment: `"sandbox"` (default, dev/Xcode installs) or `"production"` (TestFlight/App Store). */
+  APNS_ENVIRONMENT?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
 }
 
 // The Worker runs on workerd, but the combined Worker/Node test typecheck also includes DOM Crypto.

@@ -151,7 +151,14 @@ public struct AccountClient: HostPairingIssuing, Sendable {
 
   /// Development APNs registration belongs to this native sign-in, not a host credential.
   /// A nil token durably disables this installation; revisions fence late enable requests.
-  public func setRequestNotifications(installationID: UUID, revision: Int64, deviceToken: Data?, richPreviews: Bool = false) async throws {
+  public func setRequestNotifications(
+    installationID: UUID,
+    revision: Int64,
+    deviceToken: Data?,
+    richPreviews: Bool = false,
+    topic: String = "dev.joshvera.axo",
+    environment: String = "sandbox"
+  ) async throws {
     guard revision > 0, revision <= 9_007_199_254_740_991,
       deviceToken.map({ !$0.isEmpty && $0.count <= 1024 }) ?? true
     else { throw AxoClientError.invalidResponse("invalid notification registration") }
@@ -159,7 +166,7 @@ public struct AccountClient: HostPairingIssuing, Sendable {
       "action": deviceToken == nil ? "disable" : "enable"]
     if let deviceToken {
       body["previews"] = richPreviews ? "message" : "generic"
-      body["destination"] = ["topic": "dev.leostera.axo", "environment": "sandbox",
+      body["destination"] = ["topic": topic, "environment": environment,
         "token": deviceToken.map { String(format: "%02x", $0) }.joined()]
     }
     var request = URLRequest(url: endpoint.webURL("/api/v1/account/push"))

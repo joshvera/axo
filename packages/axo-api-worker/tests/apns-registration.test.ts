@@ -93,3 +93,37 @@ test("authoritative pending requests dispatch generic APNs once; revocation stop
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(sent.length, 1);
 });
+
+test("APNS_TOPIC and APNS_ENVIRONMENT configure registration scope and production APNs dispatch", async t => {
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const sent: { url: string; topic: string | null }[] = [];
+  const h = await harness({ bindings: {
+    APNS_PRIVATE_KEY: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    APNS_TEAM_ID: "TESTTEAM01", APNS_KEY_ID: "TESTKEY001",
+    APNS_TOPIC: "dev.example.axo", APNS_ENVIRONMENT: "production",
+  }, outbound: async request => {
+    if (!request.url.startsWith("https://api.push.apple.com/")) return undefined;
+    sent.push({ url: request.url, topic: request.headers.get("apns-topic") });
+    return new Response(null, { status: 200 });
+  } }); t.after(() => h.close());
+  const native = await signInNative(h, "custom-apns-person");
+  const web = await signIn(h, "custom-apns-person");
+  const host = await pairHost(h, web);
+  const daemon = await connectHost(h, web, host); t.after(() => daemon.close());
+  const { client } = await connectClient(h, web); t.after(() => client.close());
+  assert.equal((await enroll(h, native, enable())).status, 400, "default topic/sandbox rejected when custom scope configured");
+  const customEnable = {
+    action: "enable",
+    installationId: crypto.randomUUID(),
+    revision: 1,
+    destination: { topic: "dev.example.axo", environment: "production", token: "11223344" },
+  };
+  assert.equal((await enroll(h, native, customEnable)).status, 200);
+  daemon.send({ jsonrpc: "2.0", method: "axo.elicitation.requested", params: {
+    id: crypto.randomUUID(), sessionId: crypto.randomUUID(), kind: "confirm", askedBy: "agent",
+    message: "Deploy custom relay?", createdAt: Date.now(), expiresAt: Date.now() + 60_000,
+  } });
+  await settled(() => sent, value => value.length === 1);
+  assert.equal(sent[0]!.url, "https://api.push.apple.com/3/device/11223344");
+  assert.equal(sent[0]!.topic, "dev.example.axo");
+});

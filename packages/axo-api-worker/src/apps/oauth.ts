@@ -15,7 +15,7 @@ import { pkceVerifier } from "@axo/apps";
  */
 
 export const CALLBACK_PATH = "/api/v1/connections/oauth/callback";
-export const CALLBACK_URL = `https://axo.leostera.dev${CALLBACK_PATH}`;
+export const CALLBACK_URL = `https://axo.joshvera.dev${CALLBACK_PATH}`;
 const TIMEOUT_MS = 15_000;
 
 /** Where to sign in for one connection. Stored sealed with the connection. */

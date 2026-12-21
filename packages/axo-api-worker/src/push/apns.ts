@@ -5,15 +5,51 @@ import { notificationTextInput, textInputDigest } from "./text-input";
 import { notificationContentSchema, questionDigest, questionPreview, NOTIFICATION_CONFIRM_CATEGORY, NOTIFICATION_REVIEW_CATEGORY, type NotificationContent } from "./content";
 
 /** Topics are installed identities, not aliases. Never send an old-ID token to the new topic. */
+export const DEFAULT_APNS_TOPIC = "dev.leostera.axo";
+export const DEFAULT_APNS_ENVIRONMENT = "sandbox" as const;
+/** Reverse-DNS bundle identifier schema for Worker-configured `APNS_TOPIC`. */
+export const apnsConfiguredTopicSchema = z
+  .string()
+  .min(3)
+  .max(255)
+  .regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/);
 export const apnsTopicSchema = z.enum(["dev.leostera.axo.phone", "dev.leostera.axo"]);
 export const apnsEnvironmentSchema = z.enum(["sandbox", "production"]);
+export type ApnsTopic = z.infer<typeof apnsConfiguredTopicSchema>;
+export type ApnsEnvironment = z.infer<typeof apnsEnvironmentSchema>;
+export type ApnsScope = { readonly topic: ApnsTopic; readonly environment: ApnsEnvironment };
+
+/** Resolves the Worker's configured APNs topic (iOS bundle ID) and environment, defaulting when unset. */
+export function resolveApnsScope(env: {
+  readonly APNS_TOPIC?: string;
+  readonly APNS_ENVIRONMENT?: string;
+}): ApnsScope {
+  const topic = apnsConfiguredTopicSchema.parse(env.APNS_TOPIC?.trim() || DEFAULT_APNS_TOPIC);
+  const environment = apnsEnvironmentSchema.parse(env.APNS_ENVIRONMENT?.trim() || DEFAULT_APNS_ENVIRONMENT);
+  return { topic, environment };
+}
+
+const apnsTokenSchema = z.string().min(2).max(2048).regex(/^(?:[a-f0-9]{2})+$/i).transform((token) => token.toLowerCase());
+
 export const apnsDestinationSchema = z.strictObject({
   topic: apnsTopicSchema,
   environment: apnsEnvironmentSchema,
   // Apple specifies opaque token data, not a fixed byte count. Bound our input without assuming 32 bytes.
-  token: z.string().min(2).max(2048).regex(/^(?:[a-f0-9]{2})+$/i).transform((token) => token.toLowerCase()),
+  token: apnsTokenSchema,
 }).readonly().brand<"ApnsDestination">();
-export type ApnsDestination = z.infer<typeof apnsDestinationSchema>;
+export type ApnsDestination = {
+  readonly topic: ApnsTopic;
+  readonly environment: ApnsEnvironment;
+  readonly token: string;
+} & z.core.$brand<"ApnsDestination">;
+
+export function apnsDestinationSchemaFor(scope: ApnsScope) {
+  return z.strictObject({
+    topic: z.literal(scope.topic),
+    environment: z.literal(scope.environment),
+    token: apnsTokenSchema,
+  }).readonly().brand<"ApnsDestination">();
+}
 
 const routeSchema = z.strictObject({
   accountId: z.uuid(), hostId: z.uuid(), sessionId: z.uuid(), requestId: z.uuid(),
@@ -128,7 +164,7 @@ export interface ApnsCredentials {
   keyId: string;
   privateKey: string;
   environment: z.infer<typeof apnsEnvironmentSchema>;
-  topics: ReadonlyArray<z.infer<typeof apnsTopicSchema>>;
+  topics: ReadonlyArray<ApnsTopic>;
 }
 
 type ProviderScope = Omit<ApnsCredentials, "privateKey">;
@@ -165,7 +201,7 @@ export class ApnsProvider {
     const scope: ProviderScope = {
       teamId: identifier.parse(credentials.teamId), keyId: identifier.parse(credentials.keyId),
       environment: apnsEnvironmentSchema.parse(credentials.environment),
-      topics: z.array(apnsTopicSchema).min(1).max(2).parse(credentials.topics),
+      topics: z.array(apnsConfiguredTopicSchema).min(1).max(2).parse(credentials.topics),
     };
     let key: CryptoKey;
     try { key = await importPKCS8(credentials.privateKey, "ES256"); }

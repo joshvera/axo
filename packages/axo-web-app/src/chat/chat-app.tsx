@@ -22,7 +22,7 @@ import { projectSearch } from "./project-search.ts";
 import { ProjectWorkspace } from "./project-workspace.tsx";
 import { ProjectsPage } from "./projects-page.tsx";
 import { SessionsPage } from "./sessions-page.tsx";
-import { assistantPath, followInApp, isSessionsPath, parseDirectory, projectPath, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type ProjectView, type SettingsRoute } from "./route.ts";
+import { assistantPath, followInApp, isSessionsPath, parseDirectory, projectPath, resolveApiBaseUrl, sessionsPath, parseRoute, parseSettingsRoute, routePath, settingsPath, type ChatRoute, type ProjectView, type SettingsRoute } from "./route.ts";
 import {
   agentLabel, chatKey, chatTitle, ChatWorkbench, isChat, lastActivity, shortAge,
   type ChatBackend, type ChatMenuEntry, type Host,
@@ -32,8 +32,10 @@ import { ChatCache } from "./cache.ts";
 import { ElicitationInbox } from "./elicitation-inbox.tsx";
 import { NotificationSettings } from "./notification-settings.tsx";
 
-const DEFAULT_API_URL = "https://axo.leostera.dev";
-const apiBaseUrl = import.meta.env.VITE_AXO_API_BASE_URL || DEFAULT_API_URL;
+const apiBaseUrl = resolveApiBaseUrl(
+  import.meta.env.VITE_AXO_API_BASE_URL,
+  typeof window !== "undefined" ? window.location.origin : undefined,
+);
 /** While a pairing code is up, how often to look for the Mac that redeems it. */
 const PAIRING_POLL_MS = 3_000;
 /** From here up the layers sit side by side; below, they stack as on the phone. */

@@ -4,6 +4,7 @@ import { requireAccount, type AgentAccessLevel, type AuthExports } from "../auth
 import type { AuthEnvironment } from "../auth/config";
 import { serviceName } from "../apps/account";
 import { BUILD } from "../build";
+import { recordApiEvent, type McpLoggedProtocolVersion } from "../observability";
 import { hostDOName, type HostCommandOutcome } from "../host-do";
 import { oauthCorsPreflight } from "../auth/mcp-oauth";
 import {
@@ -104,7 +105,24 @@ const MCP_CORS_HEADERS: Record<string, string> = {
 const EXTENSION_ID = "dev.leostera.mcp/managed-agents";
 const TASKS_EXTENSION_ID = "io.modelcontextprotocol/tasks";
 const EXTENSION_VERSION = "2026-12-10";
-const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-06-18", "2025-03-26"];
+const SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const DEFAULT_DISCOVER_PROTOCOL_VERSION = "2026-07-28";
+const DEFAULT_INITIALIZE_PROTOCOL_VERSION = "2025-11-25";
+const RECOGNIZED_LOG_VERSIONS = new Set<McpLoggedProtocolVersion>([
+  "2026-07-28",
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+  "2024-10-07",
+]);
+
+function classifyRequestedProtocolVersion(raw: string | undefined): McpLoggedProtocolVersion {
+  if (!raw) return "none";
+  return RECOGNIZED_LOG_VERSIONS.has(raw as McpLoggedProtocolVersion)
+    ? (raw as McpLoggedProtocolVersion)
+    : "other";
+}
 const VALID_AGENT_STATUSES = new Set([
   "starting",
   "idle",
@@ -245,33 +263,76 @@ export async function serveAccountManagedAgentsMcp(
   }
 
   const parsed = await parseJsonRpcRequest(request);
-  if (parsed instanceof Response) return parsed;
+  if (parsed instanceof Response) {
+    recordApiEvent({ event: "mcp_rpc", method: "invalid", profile, outcome: "rpc_error", rpcCode: -32600 });
+    return parsed;
+  }
   const body = parsed;
+  const headerProtocolVersion = request.headers.get("MCP-Protocol-Version")?.trim();
+  const negotiatedHeaderVersion =
+    headerProtocolVersion && SUPPORTED_PROTOCOL_VERSIONS.includes(headerProtocolVersion)
+      ? headerProtocolVersion
+      : undefined;
+  const responseExtraHeaders: Record<string, string> = negotiatedHeaderVersion
+    ? { "MCP-Protocol-Version": negotiatedHeaderVersion }
+    : {};
 
   if (body.id === undefined) {
-    return new Response(null, { status: 202, headers: { ...PRIVATE_HEADERS, ...MCP_CORS_HEADERS } });
+    recordApiEvent({
+      event: "mcp_rpc",
+      method: body.method,
+      profile,
+      ...(negotiatedHeaderVersion ? { protocolVersion: negotiatedHeaderVersion } : {}),
+      outcome: "accepted",
+    });
+    return new Response(null, {
+      status: 202,
+      headers: { ...PRIVATE_HEADERS, ...MCP_CORS_HEADERS, ...responseExtraHeaders },
+    });
   }
 
   const hosts = await listResolvedHosts(caller.accountId, exports, ctx);
   if (!hosts) {
-    return jsonRpcError(body.id, -32000, "Account directory unavailable");
+    recordApiEvent({
+      event: "mcp_rpc",
+      method: body.method,
+      profile,
+      ...(negotiatedHeaderVersion ? { protocolVersion: negotiatedHeaderVersion } : {}),
+      outcome: "rpc_error",
+      rpcCode: -32000,
+    });
+    return jsonRpcError(body.id, -32000, "Account directory unavailable", responseExtraHeaders);
   }
   const clientId = sanitizeClientId(caller.sessionDigest);
   const access = caller.agentAccess;
 
   switch (body.method) {
     case "ping":
-      return jsonRpcResult(body.id, {});
+      recordApiEvent({
+        event: "mcp_rpc",
+        method: body.method,
+        profile,
+        ...(negotiatedHeaderVersion ? { protocolVersion: negotiatedHeaderVersion } : {}),
+        outcome: "ok",
+      });
+      return jsonRpcResult(body.id, {}, responseExtraHeaders);
 
     case "initialize":
     case "server/discover": {
-      const requestedVersion =
+      const paramVersion =
         isRecord(body.params) && typeof body.params.protocolVersion === "string"
-          ? body.params.protocolVersion
-          : SUPPORTED_PROTOCOL_VERSIONS[0]!;
-      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
-        ? requestedVersion
-        : SUPPORTED_PROTOCOL_VERSIONS[0]!;
+          ? body.params.protocolVersion.trim()
+          : undefined;
+      const rawRequestedVersion = paramVersion || headerProtocolVersion || undefined;
+      const fallbackVersion =
+        body.method === "server/discover"
+          ? DEFAULT_DISCOVER_PROTOCOL_VERSION
+          : DEFAULT_INITIALIZE_PROTOCOL_VERSION;
+      const protocolVersion =
+        rawRequestedVersion && SUPPORTED_PROTOCOL_VERSIONS.includes(rawRequestedVersion)
+          ? rawRequestedVersion
+          : fallbackVersion;
+      const loggedRequestedVersion = classifyRequestedProtocolVersion(rawRequestedVersion);
       const caps = {
         ...(await discoverFleetCapabilities(caller.accountId, clientId, access, hosts, ctx)),
         ...(hasKeystone(env) ? { offlineQueue: true } : {}),
@@ -317,24 +378,51 @@ export async function serveAccountManagedAgentsMcp(
             "and pass projectId in agents_create (or call projects_move) to file sessions into a project. " +
             "Pass supervisor: \"<host>:<sessionId>\" in agents_create (or call agents_supervise) to receive automatic [Supervision: completed|blocked|failed] signals without polling loops. " +
             "Agent, session, timer, terminal, and submission IDs are formatted as <host>:<id> and route automatically.";
-      return jsonRpcResult(body.id, {
+      const capabilities: Record<string, unknown> =
+        body.method === "server/discover"
+          ? {
+              tools: {},
+              resources: { listChanged: false },
+              extensions: extMap,
+            }
+          : {
+              tools: {},
+              resources: { listChanged: false },
+              extensions: extMap,
+              experimental: extMap,
+            };
+      recordApiEvent({
+        event: "mcp_rpc",
+        method: body.method,
+        profile,
         protocolVersion,
-        capabilities: {
-          tools: {},
-          resources: { listChanged: false },
-          extensions: extMap,
-          experimental: extMap,
-        },
-        serverInfo: {
-          name: profile === "all" ? "axo" : `axo-${profile}`,
-          version: BUILD,
-        },
-        instructions,
+        requestedVersion: loggedRequestedVersion,
+        outcome: "ok",
       });
+      return jsonRpcResult(
+        body.id,
+        {
+          protocolVersion,
+          capabilities,
+          serverInfo: {
+            name: profile === "all" ? "axo" : `axo-${profile}`,
+            version: BUILD,
+          },
+          instructions,
+        },
+        { "MCP-Protocol-Version": protocolVersion },
+      );
     }
 
     case "tools/list":
-      return jsonRpcResult(body.id, { tools: fleetToolDefinitions(profile) });
+      recordApiEvent({
+        event: "mcp_rpc",
+        method: body.method,
+        profile,
+        ...(negotiatedHeaderVersion ? { protocolVersion: negotiatedHeaderVersion } : {}),
+        outcome: "ok",
+      });
+      return jsonRpcResult(body.id, { tools: fleetToolDefinitions(profile) }, responseExtraHeaders);
 
     case "tools/call":
       return handleAccountToolCall(
@@ -2257,7 +2345,6 @@ function fleetToolDefinitions(profile: McpProfile = "all") {
             : {}),
         },
         required: profile === "managed-agents" ? ["idempotencyKey", "harness"] : ["idempotencyKey"],
-        ...(profile === "all" ? { anyOf: [{ required: ["harness"] }, { required: ["projectId"] }] } : {}),
         additionalProperties: false,
       },
     },
@@ -2456,10 +2543,10 @@ function jsonResponse(body: unknown, status: number, extra: Record<string, strin
   });
 }
 
-function jsonRpcResult(id: JsonRpcId, result: unknown): Response {
-  return jsonResponse({ jsonrpc: "2.0", id, result }, 200);
+function jsonRpcResult(id: JsonRpcId, result: unknown, extra: Record<string, string> = {}): Response {
+  return jsonResponse({ jsonrpc: "2.0", id, result }, 200, extra);
 }
 
-function jsonRpcError(id: JsonRpcId, code: number, message: string): Response {
-  return jsonResponse({ jsonrpc: "2.0", id, error: { code, message } }, 200);
+function jsonRpcError(id: JsonRpcId, code: number, message: string, extra: Record<string, string> = {}): Response {
+  return jsonResponse({ jsonrpc: "2.0", id, error: { code, message } }, 200, extra);
 }

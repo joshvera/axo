@@ -33,7 +33,7 @@ type AssetsNamespace = { getByName(name: string): unknown };
 
 /** The address a person opens an asset at, signed in to its account. */
 export function assetUrl(hash: string): string {
-  return `https://axo.leostera.dev/api/v1/account/assets/${hash}`;
+  return `https://axo.joshvera.dev/api/v1/account/assets/${hash}`;
 }
 
 /** An asset as a file a script returns: what the Mac's `apps_run` fetches, and its link. */

@@ -4,7 +4,7 @@
 <dict>
     <key>keychain-access-groups</key>
     <array>
-        <string>$(AppIdentifierPrefix)dev.leostera.axo</string>
+        <string>$(AppIdentifierPrefix)dev.joshvera.axo</string>
     </array>
     <key>aps-environment</key>
     <string>development</string>

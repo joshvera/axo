@@ -4,7 +4,7 @@ import WebKit
 /// The unified Ask Axo surface: the same account assistant as the web app, paired with
 /// native Apple Speech dictation (global hold-to-talk and open-mic).
 struct AskAxoView: View {
-  static let browserURL = URL(string: "https://axo.leostera.dev/app/assistant")!
+  static let browserURL = URL(string: "https://axo.joshvera.dev/app/assistant")!
   /// The web app registers `window.axoAssistantVoice` specifically on `?surface=bubble`.
   static let embeddedURL = browserURL.appending(queryItems: [.init(name: "surface", value: "bubble")])
 
