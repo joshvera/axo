@@ -63,8 +63,7 @@ fn sessions_capabilities() -> Value {
 }
 
 pub fn managed_extensions_block(installed: &[axo_agent::AgentKind]) -> Value {
-    json!({
-        axo_managed_agents::EXTENSION_ID: managed_agents_capabilities(installed),
+    let mut extensions = json!({
         axo_managed_agents::sessions::SESSIONS_EXTENSION_ID: sessions_capabilities(),
         axo_managed_agents::TASKS_EXTENSION_ID: {},
         "dev.leostera.mcp/timers": {
@@ -97,7 +96,12 @@ pub fn managed_extensions_block(installed: &[axo_agent::AgentKind]) -> Value {
                 "launch_app", "bring_to_front", "set_window_frame"
             ]
         }
-    })
+    });
+    // The managed-agents schema requires at least one harness.
+    if !installed.is_empty() {
+        extensions[axo_managed_agents::EXTENSION_ID] = managed_agents_capabilities(installed);
+    }
+    extensions
 }
 
 fn is_terminal_submission_state(state: &str) -> bool {

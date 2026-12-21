@@ -515,15 +515,21 @@ async fn handle_remote_mcp(core: &Arc<Core>, principal: &Principal, frame: &Valu
             // concurrent version check independently so fast peers still count.
             const MCP_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
             let installed = crate::agents::installed(&core.home, MCP_VERSION_TIMEOUT).await;
+            let mut capabilities = serde_json::json!({
+                "tools": { "listChanged": false },
+                (key): mcp_wire::managed_extensions_block(&installed),
+            });
+            if installed.is_empty() {
+                // Omission alone looks like a legacy host that never reported a catalog.
+                capabilities["experimental"]["dev.joshvera.axo/no-installed-agents"] =
+                    serde_json::json!({});
+            }
             serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
                     "protocolVersion": version,
-                    "capabilities": {
-                        "tools": { "listChanged": false },
-                        (key): mcp_wire::managed_extensions_block(&installed),
-                    },
+                    "capabilities": capabilities,
                     "serverInfo": { "name": "axo", "version": mcp_wire::server_version() },
                 }
             })
@@ -1203,7 +1209,7 @@ mod tests {
         };
         let fixture = Fixture::new().await;
         let handler = methods(&fixture);
-        let catalog = async |method: &str| {
+        let catalog = async |method: &str, empty: bool| {
             let reply = tokio::time::timeout(
                 Duration::from_secs(4),
                 as_account(
@@ -1222,8 +1228,22 @@ mod tests {
             } else {
                 "extensions"
             };
-            reply["result"]["response"]["result"]["capabilities"][key]
-                [axo_managed_agents::EXTENSION_ID]["harnesses"]
+            let caps = &reply["result"]["response"]["result"]["capabilities"];
+            let marker = "dev.joshvera.axo/no-installed-agents";
+            assert!(caps[key][axo_managed_agents::sessions::SESSIONS_EXTENSION_ID].is_object());
+            assert!(caps["extensions"].get(marker).is_none());
+            if empty {
+                for map in ["extensions", "experimental"] {
+                    assert!(
+                        caps[map].get(axo_managed_agents::EXTENSION_ID).is_none(),
+                        "{method} advertised managed agents in {map} without installed harnesses"
+                    );
+                }
+                assert_eq!(caps["experimental"][marker], json!({}), "{method}");
+                return Vec::new();
+            }
+            assert!(caps["experimental"].get(marker).is_none());
+            caps[key][axo_managed_agents::EXTENSION_ID]["harnesses"]
                 .as_array()
                 .unwrap_or_else(|| panic!("{reply}"))
                 .clone()
@@ -1236,8 +1256,11 @@ mod tests {
             )
             .await;
             assert_eq!(installed["result"]["agents"], json!(expected));
-            let harnesses = catalog("initialize").await;
-            assert_eq!(harnesses, catalog("server/discover").await);
+            let harnesses = catalog("initialize", expected.is_empty()).await;
+            assert_eq!(
+                harnesses,
+                catalog("server/discover", expected.is_empty()).await
+            );
             assert_eq!(harnesses.len(), expected.len());
             for (kind, h) in expected.iter().zip(harnesses) {
                 assert_eq!(h["id"], kind.as_str());
@@ -1262,7 +1285,7 @@ mod tests {
         check(&[AgentKind::Pi, AgentKind::OpenCode, AgentKind::ClaudeCode]).await;
         install(AgentKind::Pi, "exec /bin/sleep 30");
         install(AgentKind::Agy, "echo 1.6.1");
-        let partial = catalog("server/discover").await;
+        let partial = catalog("server/discover", false).await;
         assert_eq!(
             partial
                 .iter()
