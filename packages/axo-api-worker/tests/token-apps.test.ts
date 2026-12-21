@@ -57,7 +57,7 @@ test("Hetzner is listed without any client of Axo's, asking for a token the pers
     "list_firewalls", "list_volumes", "list_storage_boxes", "request"]);
   const tools = apps.tools().filter((t) => t.service === "apps.hetzner");
   assert.ok(tools.every((t) => (t.inputSchema.required as string[])[0] === "account"));
-  assert.match(tools[0]!.description, /the person adds one at https:\/\/axo\.leostera\.dev\/app\/settings\/apps\/hetzner/);
+  assert.match(tools[0]!.description, /the person adds one at https:\/\/axo\.joshvera\.dev\/app\/settings\/apps\/hetzner/);
 });
 
 test("a token is checked before it is stored; a refused one, or one without a name, is not stored", async () => {
@@ -129,7 +129,7 @@ test("a token Hetzner refuses is dropped: the project stays listed, needing a ne
   await apps.addToken("hetzner", "personal", { token: "hz-personal-token" });
   hetzner.revoke("hz-personal-token");
   const message = await refused(apps.call("hetzner", "list_zones", { account: "personal" }));
-  assert.match(message, /personal: Hetzner refused the token; add a new one at https:\/\/axo\.leostera\.dev\/app\/settings\/apps\/hetzner/);
+  assert.match(message, /personal: Hetzner refused the token; add a new one at https:\/\/axo\.joshvera\.dev\/app\/settings\/apps\/hetzner/);
   assert.deepEqual(apps.accounts("hetzner"), [{ account: "personal", state: "needsSignIn", lastError: "Hetzner refused the token" }]);
   assert.match(await refused(apps.call("hetzner", "list_zones", { account: "personal" })), /needs adding again/);
 

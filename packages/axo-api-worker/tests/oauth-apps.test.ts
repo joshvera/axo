@@ -69,7 +69,7 @@ test("an OAuth app is listed before its provider's client is set up, with where 
     provider: "github", ready: false, consoleUrl: "https://github.com/settings/developers", redirectUri: "https://axo.joshvera.dev/api/v1/connections/oauth/callback",
   } });
   assert.ok(!apps.tools().some((t) => t.service === "apps.github"), "no tools until it can be used");
-  assert.match(await refused(apps.call("github", "get_me", { account: "ada" })), /^GitHub is not set up yet: the person enters GitHub's OAuth client at https:\/\/axo\.leostera\.dev\/app\/settings\/apps\/github$/);
+  assert.match(await refused(apps.call("github", "get_me", { account: "ada" })), /^GitHub is not set up yet: the person enters GitHub's OAuth client at https:\/\/axo\.joshvera\.dev\/app\/settings\/apps\/github$/);
   assert.match(await refused(apps.signInLink("github")), /not set up yet/);
   assert.match(await refused(apps.setClient("github", "Iv1 abc", "secret")), /without spaces/);
   assert.match(await refused(apps.setClient("hetzner", "id", "secret")), /does not sign in with an OAuth client/);
@@ -105,7 +105,7 @@ test("GitHub signs in with the person's OAuth app, is named by the login, and it
   assert.deepEqual([github.provider, github.signIn.kind, github.state], ["GitHub", "oauth", "needsSignIn"]);
   assert.deepEqual(github.tools, ["get_me", "list_repos", "search", "list_issues", "get_issue", "create_issue", "comment", "get_pull", "get_file", "list_notifications", "request"]);
   assert.ok(apps.tools().filter((t) => t.service === "apps.github").every((t) => (t.inputSchema.required as string[])[0] === "account"));
-  assert.match(await refused(apps.call("github", "get_me", { account: "ada" })), /^needs sign-in: https:\/\/axo\.leostera\.dev\/api\/v1\/connections\/oauth\/start\?flow=/);
+  assert.match(await refused(apps.call("github", "get_me", { account: "ada" })), /^needs sign-in: https:\/\/axo\.joshvera\.dev\/api\/v1\/connections\/oauth\/start\?flow=/);
 
   assert.deepEqual(await signIn("github"), { name: "apps.github" });
   const asked = fake.oauth.authorizeUrls[0]!;

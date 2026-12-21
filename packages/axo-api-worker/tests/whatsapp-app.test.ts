@@ -115,7 +115,7 @@ test("a link that failed, or was cancelled, adds nothing; a cancelled device for
 
 test("a call runs on the account's device; an unknown account, or one WhatsApp unlinked, says to link it", async () => {
   const f = fixture();
-  assert.match((await refused(f.apps.call("whatsapp", "list_chats", { account: "+447700900123" }))).message, /no WhatsApp account yet; the person adds one at https:\/\/axo\.leostera\.dev\/app\/settings\/apps\/whatsapp/);
+  assert.match((await refused(f.apps.call("whatsapp", "list_chats", { account: "+447700900123" }))).message, /no WhatsApp account yet; the person adds one at https:\/\/axo\.joshvera\.dev\/app\/settings\/apps\/whatsapp/);
   const device = await linked(f);
   assert.deepEqual(await f.apps.call("whatsapp", "search", { account: "+447700900123", query: "dinner" }), { tool: "search", ok: true });
   assert.deepEqual(device.runs, [{ tool: "search", input: { query: "dinner" } }], "the account is the gateway's; the device gets the tool's own input");

@@ -51,7 +51,7 @@ test("an agent adds a server that needs sign-in, the person signs in, and a scri
   const { server, h, session, call } = await fixture(t);
   const added = appsResults["axo.apps.add"].parse(result(await call("axo.apps.add", { name: "linear", url: server.url })));
   assert.equal(added.app.state, "needsSignIn");
-  assert.match(added.signInUrl!, /^https:\/\/axo\.leostera\.dev\/api\/v1\/connections\/oauth\/start\?flow=/);
+  assert.match(added.signInUrl!, /^https:\/\/axo\.joshvera\.dev\/api\/v1\/connections\/oauth\/start\?flow=/);
   assert.equal(server.clients.size, 1, "Axo registered itself as a client");
 
   const landed = await signInThroughBrowser(h, server, session, added.signInUrl!);
@@ -186,7 +186,7 @@ test("a server whose tools answer 401 says so on its page and to the agent, unti
   const refused = await call("axo.apps.run", { code: `async () => codemode.paypal.list_issues({})` });
   assert.ok("error" in refused, JSON.stringify(refused));
   assert.match(refused.error.message, /401 Unauthorized/);
-  assert.match(refused.error.message, /signs in to paypal again: remove it at https:\/\/axo\.leostera\.dev\/app\/settings\/apps\/mcp and add it back/);
+  assert.match(refused.error.message, /signs in to paypal again: remove it at https:\/\/axo\.joshvera\.dev\/app\/settings\/apps\/mcp and add it back/);
   assert.deepEqual(await state(), ["ready", "its tools answered Unauthorized: Failed to fetch transactions: 401 Unauthorized"]);
   server.upstreamRefuses = false;
   result(await call("axo.apps.run", { code: `async () => codemode.paypal.list_issues({})` }));

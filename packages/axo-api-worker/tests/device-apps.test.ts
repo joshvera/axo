@@ -84,7 +84,7 @@ test("a device sign-in shows the code, asks OpenAI at most once per interval, an
 
 test("respond is one streamed, unstored Codex turn as the ChatGPT account, and the grant never leaves", async () => {
   const { apps, openai, signIn } = fixture();
-  assert.match(await refused(apps.call("chatgpt", "list_models", { account: "ada@example.com" })), /no ChatGPT account yet; the person adds one at https:\/\/axo\.leostera\.dev\/app\/settings\/apps\/chatgpt/);
+  assert.match(await refused(apps.call("chatgpt", "list_models", { account: "ada@example.com" })), /no ChatGPT account yet; the person adds one at https:\/\/axo\.joshvera\.dev\/app\/settings\/apps\/chatgpt/);
   await signIn();
   const answer = (await apps.call("chatgpt", "respond", { account: "ada@example.com", model: "gpt-5.5", input: "hello", reasoningEffort: "low" })) as Record<string, unknown>;
   assert.deepEqual(answer, { id: "resp_1", model: "gpt-5.5", status: "completed", text: "You said: hello", reasoning: "Thinking about it", usage: { input_tokens: 5, output_tokens: 4 }, truncated: false });

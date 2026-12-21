@@ -192,7 +192,7 @@ test("a dropped connection fails a read, and leaves a send may-have-run", async 
 test("a session Telegram ended is dropped and asks for sign-in again", async () => {
   const { apps, telegram } = await signedIn();
   telegram.fail = "ended";
-  assert.match((await refused(apps.call("telegram", "get_me", { account: "@ada" }))).message, /Telegram ended this session; sign in again at https:\/\/axo\.leostera\.dev\/app\/settings\/apps\/telegram/);
+  assert.match((await refused(apps.call("telegram", "get_me", { account: "@ada" }))).message, /Telegram ended this session; sign in again at https:\/\/axo\.joshvera\.dev\/app\/settings\/apps\/telegram/);
   assert.deepEqual(apps.accounts("telegram"), [{ account: "@ada", state: "needsSignIn", lastError: "Telegram ended this session" }]);
 });
 

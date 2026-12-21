@@ -73,6 +73,7 @@ import {
   isPermanentRefusalCode,
   type DrainSendOutcome,
   type InboxSubmissionRecord,
+  type KeystoneEnv,
 } from "./mcp/inbox";
 import type { WorkerSupervisionsRoute } from "./auth/account-manager";
 import type { SupervisionDelivery, SupervisionEvent } from "./supervision-store";
@@ -326,6 +327,9 @@ const hostRemoteMethods = {
 type HostRemoteMethod = keyof typeof hostRemoteMethods;
 
 export class AxoHostDO extends AxoHostRelay {
+  // Self-hosted sites can omit the optional inbox binding entirely.
+  declare protected env: Env & KeystoneEnv;
+
   private cloudRuntime: CloudAgentRuntime | null = null;
   private cloudReady: Promise<void> | null = null;
   private cloudQuestions: CloudElicitations | null = null;

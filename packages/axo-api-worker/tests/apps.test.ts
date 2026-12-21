@@ -83,7 +83,7 @@ test("Gmail is listed needing sign-in; a call before it hands the agent a sign-i
   assert.ok(tools.every(([, required]: [string, string[]]) => required[0] === "account"), "every tool needs an account");
 
   const early = failure(await execute(`async () => codemode.apps.gmail.get_profile({ account: "ada@example.com", account: "ada@example.com" })`));
-  const link = /https:\/\/axo\.leostera\.dev\/api\/v1\/connections\/oauth\/start\?flow=[0-9a-f-]+/.exec(early)?.[0];
+  const link = /https:\/\/axo\.joshvera\.dev\/api\/v1\/connections\/oauth\/start\?flow=[0-9a-f-]+/.exec(early)?.[0];
   assert.ok(link, early);
 
   const landed = await signInThroughBrowser(h, google, session, link);
