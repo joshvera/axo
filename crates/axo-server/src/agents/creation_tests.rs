@@ -17,7 +17,7 @@ fn request(f: &Fixture, target: Option<SessionId>) -> service::CreateParams {
     }
 }
 
-async fn log_session(f: &Fixture, principal: &Principal) -> SessionId {
+pub(super) async fn log_session(f: &Fixture, principal: &Principal) -> SessionId {
     let result = sessions_service::create(
         &f.core,
         principal,

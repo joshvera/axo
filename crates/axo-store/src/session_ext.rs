@@ -457,10 +457,12 @@ pub fn ensure_session_transcript_path(
     Ok(())
 }
 
-/// Durable session state before opening compute. Keep the transcript and any
-/// native conversation binding, but make the panes dormant again on failure.
+/// The harness and its native binding form one identity. Restore both if
+/// provisional compute fails, without touching the session transcript.
 pub struct AttachmentRollback {
     id: SessionId,
+    agent: String,
+    conversation: Option<String>,
     state: String,
     archived_at: Option<i64>,
     reason: Option<String>,
@@ -479,8 +481,11 @@ impl AttachmentRollback {
         ).map_err(io::Error::other)?;
         tx.execute(
             "UPDATE sessions SET state = ?, archived_at = ?, termination_reason = ?,
-             name = ?, manual_name = ? WHERE id = ?",
-            params![self.state, self.archived_at, self.reason, self.name, self.manual_name, id],
+             name = ?, manual_name = ?, agent = ?, agent_conversation = ? WHERE id = ?",
+            params![
+                self.state, self.archived_at, self.reason, self.name, self.manual_name,
+                self.agent, self.conversation, id
+            ],
         ).map_err(io::Error::other)?;
         tx.commit().map_err(io::Error::other)
     }
@@ -499,18 +504,18 @@ pub fn attach_compute_to_session(
 ) -> io::Result<(StoredSession, AttachmentRollback)> {
     let sid = session_id.to_string();
     let tx = database.transaction().map_err(io::Error::other)?;
-    let (initial_pwd, previous, bound, rollback) = tx
+    let (initial_pwd, rollback) = tx
         .query_row(
-            "SELECT initial_pwd, agent, agent_conversation IS NOT NULL,
+            "SELECT initial_pwd, agent, agent_conversation,
              state, archived_at, termination_reason, name, manual_name FROM sessions WHERE id = ?",
             params![&sid],
             |row| {
                 Ok((
                     PathBuf::from(row.get::<_, String>(0)?),
-                    row.get::<_, String>(1)?,
-                    row.get::<_, bool>(2)?,
                     AttachmentRollback {
                         id: session_id,
+                        agent: row.get(1)?,
+                        conversation: row.get(2)?,
                         state: row.get(3)?,
                         archived_at: row.get(4)?,
                         reason: row.get(5)?,
@@ -523,9 +528,9 @@ pub fn attach_compute_to_session(
         .optional()
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session does not exist"))?;
-    if bound
-        && previous != agent.as_str()
-        && (previous == AgentKind::Agy.as_str() || agent == AgentKind::Agy)
+    if rollback.conversation.is_some()
+        && rollback.agent != agent.as_str()
+        && (rollback.agent == AgentKind::Agy.as_str() || agent == AgentKind::Agy)
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
