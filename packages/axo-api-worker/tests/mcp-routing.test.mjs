@@ -9,13 +9,14 @@ import { callAccountTool, serveAccountManagedAgentsMcp, serveHostManagedAgentsMc
 const accountId = "00000000-0000-4000-8000-000000000001";
 const projectId = "00000000-0000-4000-8000-000000000002";
 
-function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false } = {}) {
+function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true } = {}) {
   const hosts = [
     { label: "alpha", hostKind: cloud ? "cloud" : "mac", hostId: "00000000-0000-4000-8000-000000000003" },
     { label: "beta", hostId: "00000000-0000-4000-8000-000000000004" },
   ];
   const cloudRuntime = cloud ? cloudRuntimeFixture().runtime : undefined;
   const creates = [];
+  const writes = [];
   const manager = {
     verifySession: async () => ({ digest: "test" }),
     clientHosts: async () => hosts,
@@ -27,7 +28,10 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
       const host = hosts.find(h => name === accountId + ":" + h.hostId);
       assert.ok(host);
       const catalog = host.label === "alpha" ? alpha : beta;
-      return { async presence() { return { online: catalog !== "offline" }; }, async mcpCall({ frame }) {
+      return { async command(method, params) {
+        writes.push([method, params]);
+        return { result: { saved } };
+      }, async presence() { return { online: catalog !== "offline" }; }, async mcpCall({ frame }) {
         if (host.hostKind === "cloud") return cloudMcpCall(cloudRuntime, frame);
         const first = host.label === "alpha";
         if (frame.method === "server/discover" || frame.method === "initialize") {
@@ -57,11 +61,11 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   };
   const create = args => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
     name: "agents_create", args: { idempotencyKey: "create-child", ...args }, env: {}, exports, ctx: { exports } });
-  const settings = async (method, host) => {
+  const rpc = async (method, host, params) => {
     const request = new Request("https://test.invalid/mcp", {
       method: "POST",
       headers: { Authorization: "Bearer " + formatSessionToken(newSessionToken(accountId)) },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     });
     const env = { OAUTH_CLIENT_ID: "test", SESSION_SECRET: "x".repeat(32) };
     const response = host
@@ -69,6 +73,10 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
       : await serveAccountManagedAgentsMcp(request, env, exports, { exports });
     assert.equal(response.status, 200);
     const { result } = await response.json();
+    return result;
+  };
+  const settings = async (method, host) => {
+    const result = await rpc(method, host);
     if (!host && method === "server/discover") {
       assert.equal(result.capabilities.experimental, undefined);
     } else if (!host) {
@@ -87,7 +95,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   const discover = async (method, host) => (await settings(method, host))?.harnesses;
   const createSession = () => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
     name: "sessions_create", args: { idempotencyKey: "create-log" }, env: {}, exports, ctx: { exports } });
-  return { creates, create, createSession, discover, settings };
+  return { rpc, writes, creates, create, createSession, discover, settings };
 }
 
 test("automatic creation selects a host advertising the requested or inherited harness", async () => {
@@ -143,11 +151,11 @@ test("failed discovery and malformed catalogs do not enable legacy fallback", as
   assert.equal(result.structuredContent.error.code, "agentUnavailable");
 });
 
-test("creation without a harness or project default never reaches a host", async () => {
+test("default creation never falls back to an incompatible host", async () => {
   const { create, creates } = fleet();
   const result = await create({});
   assert.deepEqual(creates, []);
-  assert.equal(result.structuredContent.error.code, "invalidArgument");
+  assert.equal(result.structuredContent.error.code, "agentUnavailable");
 });
 for (const catalog of ["no-installed", "failed", "offline", [], null, "broken-extension", [{ id: "pi" }]]) {
   test(`fleet discovery never invents harnesses for ${JSON.stringify(catalog)} hosts`, async () => {
@@ -232,6 +240,54 @@ test("a cloud-only fleet advertises and routes its installed Pi harness", async 
   const { discover, create } = fleet({ cloud: true, beta: "offline" });
   const harnesses = await discover("server/discover");
   assert.deepEqual(harnesses.map(harness => harness.id), ["pi"]);
-  const result = await create({ harness: "pi" });
+  const result = await create({ harness: "pi", model: "automodel" });
   assert.match(result.structuredContent.agent.id, /^alpha:/);
+  const replay = await create({ harness: "pi", model: "automodel" });
+  assert.equal(replay.structuredContent.created, false);
+});
+
+test("new workers route by Codex default and confirm settings without a project", async () => {
+  for (const [args, id, thinkingLevel] of [
+    [{}, "gpt-6.3-astra", "medium"],
+    [{ model: "custom" }, "custom", "medium"],
+    [{ harness: "codex", effort: "low" }, "gpt-6.3-astra", "low"],
+    [{ model: "codex/custom", thinkingLevel: "high" }, "custom", "high"],
+  ]) {
+    const { create, creates, writes } = fleet({ beta: ["codex"] });
+    const result = await create(args);
+    assert.deepEqual(creates, [["beta", "codex"]]);
+    assert.ok(!result.isError, JSON.stringify(result));
+    assert.deepEqual(writes, [["axo.remote.session.model.set", {
+      target: { hostId: "00000000-0000-4000-8000-000000000004", hostGeneration: undefined },
+      sessionId: "child", model: { provider: "codex", id }, thinkingLevel,
+    }]]);
+  }
+});
+
+test("reject invalid settings before allocating a worker", async () => {
+  for (const args of [{ effort: "loud" }, { model: "codex/" }, { harness: "agy", effort: "high" },
+    { effort: "high", thinkingLevel: "low" }]) {
+    const { create, creates } = fleet({ alpha: ["codex"] });
+    assert.equal((await create(args)).isError, true);
+    assert.deepEqual(creates, []);
+  }
+});
+
+test("per-host creation stays pinned and fails clearly if settings are unconfirmed", async () => {
+  const { rpc, creates, writes } = fleet({ alpha: ["codex"], beta: ["codex"], saved: false });
+  const result = await rpc("tools/call", "beta", {
+    name: "agents_create", arguments: { idempotencyKey: "pinned-create", effort: "high" },
+  });
+  assert.deepEqual(creates, [["beta", "codex"]]);
+  assert.equal(writes[0][1].thinkingLevel, "high");
+  assert.equal(result.isError, true);
+  assert.match(result.structuredContent.error.message, /beta:child.*before sending a prompt/);
+});
+
+test("a Pi override applies only caller settings, including a model ID containing slashes", async () => {
+  const { create, writes } = fleet();
+  const result = await create({ harness: "pi", model: "local/team/custom" });
+  assert.ok(!result.isError);
+  assert.deepEqual(writes[0][1].model, { provider: "local", id: "team/custom" });
+  assert.equal(writes[0][1].thinkingLevel, undefined);
 });
