@@ -199,7 +199,7 @@ async fn live_projects_get() {
             .expect("invalid assignment");
     assert!(
         assignment.valid()
-            && assignment.role == Role::Member
+            && matches!(assignment.role, Role::Member | Role::Coordinator)
             && assignment.project_name.as_deref() == Some("Axo")
     );
     let project = assignment.project_id.unwrap();

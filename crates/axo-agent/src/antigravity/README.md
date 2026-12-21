@@ -47,7 +47,7 @@ AXO_AGY_REHEARSE=interactive cargo test --offline -p axo-server --lib -- \
 ```
 
 Only after explicit authorization for one real generation, run from an
-Axo member session with its current `AXO_SESSION_CONTEXT` and the assigned
+Axo member or coordinator session with its current `AXO_SESSION_CONTEXT` and the assigned
 Axo project UUID. Substitute the UUID below. Cargo's offline flag applies
 to dependency resolution. The native AGY process makes live requests.
 
