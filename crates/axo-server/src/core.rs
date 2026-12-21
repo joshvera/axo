@@ -41,6 +41,7 @@ pub(crate) struct Core {
     pub(crate) attach_socket_path: PathBuf,
     /// Where axod listens, for agents that call back into it (RFD0015).
     pub(crate) agent_socket: PathBuf,
+    pub(crate) mcp_url: String,
     pub(crate) pi_directories: PiDirectories,
     /// Every Mac's transcripts by host (RFD0022); other Macs' are copies.
     pub(crate) sessions_directory: PathBuf,
@@ -96,6 +97,7 @@ pub(crate) struct CoreParts {
     pub(crate) home: PathBuf,
     pub(crate) attach_socket_path: PathBuf,
     pub(crate) agent_socket: PathBuf,
+    pub(crate) mcp_url: String,
     pub(crate) pi_directories: PiDirectories,
     pub(crate) sessions_directory: PathBuf,
     pub(crate) settings: Settings,
@@ -124,6 +126,7 @@ impl Core {
         let computer = Arc::default();
         Self {
             store: parts.store,
+            mcp_url: parts.mcp_url,
             events: Events::default(),
             catalog: Catalog::default(),
             registry: crate::sessions::Registry::default(),

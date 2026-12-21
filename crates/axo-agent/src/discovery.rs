@@ -53,6 +53,7 @@ pub const fn override_variable(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Pi => "AXO_PI_EXECUTABLE",
         AgentKind::Codex => "AXO_CODEX_EXECUTABLE",
+        AgentKind::Agy => "AXO_AGY_EXECUTABLE",
         AgentKind::OpenCode => "AXO_OPENCODE_EXECUTABLE",
         AgentKind::ClaudeCode => "AXO_CLAUDE_CODE_EXECUTABLE",
     }
@@ -63,6 +64,7 @@ pub const fn executable_name(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Pi => "pi",
         AgentKind::Codex => "codex",
+        AgentKind::Agy => "agy",
         AgentKind::OpenCode => "opencode",
         AgentKind::ClaudeCode => "claude",
     }
@@ -73,6 +75,7 @@ fn installer_directories(kind: AgentKind) -> &'static [&'static str] {
     match kind {
         AgentKind::Pi => &[".local/bin", ".bun/bin", ".npm-global/bin"],
         AgentKind::Codex => &[".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"],
+        AgentKind::Agy => &[".local/bin"],
         AgentKind::OpenCode => &[".opencode/bin", ".local/bin", ".bun/bin", ".npm-global/bin"],
         AgentKind::ClaudeCode => &[".local/bin", ".claude/local", ".bun/bin", ".npm-global/bin"],
     }
@@ -111,7 +114,9 @@ pub(crate) fn search_paths(name: &str, directories: &[&str], places: &SearchPlac
 pub fn find(kind: AgentKind, places: &SearchPlaces) -> Result<PathBuf, DiscoveryError> {
     candidates(kind, places)
         .into_iter()
-        .find(|candidate| is_executable_file(candidate))
+        .find(|candidate| {
+            (kind != AgentKind::Agy || candidate.is_absolute()) && is_executable_file(candidate)
+        })
         .and_then(|found| std::path::absolute(found).ok())
         .ok_or(DiscoveryError::NotInstalled(kind))
 }
@@ -136,6 +141,7 @@ pub fn minimum_version(kind: AgentKind) -> Option<AgentVersion> {
     match kind {
         AgentKind::Pi => None,
         AgentKind::Codex => version(0, 170, 0),
+        AgentKind::Agy => version(1, 6, 1),
         AgentKind::OpenCode => version(2, 0, 20),
         AgentKind::ClaudeCode => version(2, 1, 0),
     }
@@ -185,6 +191,16 @@ impl fmt::Display for DiscoveryError {
                 executable.display()
             ),
             DiscoveryError::Unsupported {
+                kind: AgentKind::Agy,
+                executable,
+                version,
+                ..
+            } => write!(
+                formatter,
+                "{} is agy {version}, expected agy 1.x >= 1.6.1",
+                executable.display()
+            ),
+            DiscoveryError::Unsupported {
                 kind,
                 executable,
                 version,
@@ -230,7 +246,7 @@ pub async fn discover(
     let version = AgentVersion::parse(&output)
         .ok_or_else(|| unrecognized("its --version printed no version".to_owned()))?;
     if let Some(minimum) = minimum_version(kind)
-        && version < minimum
+        && (version < minimum || (kind == AgentKind::Agy && version.major != 1))
     {
         return Err(DiscoveryError::Unsupported {
             kind,

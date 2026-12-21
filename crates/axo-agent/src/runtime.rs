@@ -110,6 +110,7 @@ pub enum AgentCommands {
     Pi(LinkCommands),
     Codex(codex::LinkCommands),
     OpenCode(crate::opencode::LinkCommands),
+    Agy(crate::antigravity::LinkCommands),
     ClaudeCode(crate::claude::LinkCommands),
 }
 
@@ -119,6 +120,7 @@ impl AgentCommands {
             AgentCommands::Pi(_) => AgentKind::Pi,
             AgentCommands::Codex(_) => AgentKind::Codex,
             AgentCommands::OpenCode(_) => AgentKind::OpenCode,
+            AgentCommands::Agy(_) => AgentKind::Agy,
             AgentCommands::ClaudeCode(_) => AgentKind::ClaudeCode,
         }
     }
@@ -140,6 +142,7 @@ impl AgentCommands {
             }
             AgentCommands::Codex(link)
             | AgentCommands::OpenCode(link)
+            | AgentCommands::Agy(link)
             | AgentCommands::ClaudeCode(link) => {
                 link.send_message(text, delivery, command_id, attachments, timeout)
                     .await
@@ -157,6 +160,7 @@ impl AgentCommands {
             AgentCommands::Pi(link) => link.stop_turn(stop, timeout).await,
             AgentCommands::Codex(link)
             | AgentCommands::OpenCode(link)
+            | AgentCommands::Agy(link)
             | AgentCommands::ClaudeCode(link) => link.stop_turn(stop, timeout).await,
         }
     }
@@ -167,6 +171,7 @@ impl AgentCommands {
             AgentCommands::Pi(link) => link.cancel_turn(timeout).await,
             AgentCommands::Codex(link)
             | AgentCommands::OpenCode(link)
+            | AgentCommands::Agy(link)
             | AgentCommands::ClaudeCode(link) => link.cancel_turn(timeout).await,
         }
     }
@@ -177,6 +182,7 @@ impl AgentCommands {
             AgentCommands::Pi(link) => link.resume_turn(timeout).await,
             AgentCommands::Codex(link)
             | AgentCommands::OpenCode(link)
+            | AgentCommands::Agy(link)
             | AgentCommands::ClaudeCode(link) => link.resume_turn(timeout).await,
         }
     }
@@ -187,6 +193,7 @@ impl AgentCommands {
             AgentCommands::Pi(link) => link.shutdown(timeout).await,
             AgentCommands::Codex(link)
             | AgentCommands::OpenCode(link)
+            | AgentCommands::Agy(link)
             | AgentCommands::ClaudeCode(link) => link.shutdown(timeout).await,
         }
     }
@@ -202,7 +209,10 @@ impl AgentCommands {
             AgentCommands::Pi(link) => link.set_model(model, thinking_level, timeout).await,
             AgentCommands::Codex(link)
             | AgentCommands::OpenCode(link)
-            | AgentCommands::ClaudeCode(link) => link.set_model(model, thinking_level, timeout).await,
+            | AgentCommands::Agy(link)
+            | AgentCommands::ClaudeCode(link) => {
+                link.set_model(model, thinking_level, timeout).await
+            }
         }
     }
 

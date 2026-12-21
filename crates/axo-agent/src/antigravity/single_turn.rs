@@ -1,5 +1,5 @@
 //! One scoped link. No caller-supplied directory, command channel or retry policy.
-use crate::antigravity::{Installed, LinkCommands, NAME, TurnError, command_channel};
+use crate::antigravity::{Installed, LinkCommands, NAME, command_channel};
 use crate::{AgentEvent, CommandResult};
 use serde_json::{Value, json};
 use std::os::unix::fs::DirBuilderExt;
@@ -8,6 +8,30 @@ use std::time::Duration;
 use std::{fs, io};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+#[derive(Debug)]
+pub enum TurnError {
+    /// No attempt to write session/prompt.
+    NotSent(io::Error),
+    /// Dispatch started. The provider may have completed or charged for the turn.
+    Indeterminate(io::Error),
+}
+
+impl std::fmt::Display for TurnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(e) => write!(f, "Helium prompt not sent ({e})"),
+            Self::Indeterminate(e) => write!(f, "Helium outcome indeterminate, do not retry ({e})"),
+        }
+    }
+}
+impl std::error::Error for TurnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotSent(error) | Self::Indeterminate(error) => Some(error),
+        }
+    }
+}
 
 const MODEL: &str = "gemini-helium";
 const EFFORT: &str = "medium";
@@ -53,7 +77,7 @@ impl Drop for Scratch {
 impl Installed {
     /// Run one text turn on Google AI Ultra with Helium Medium. A dropped
     /// future has an unknown outcome. Never automatically replay it.
-    pub async fn helium_medium(self, prompt: &str) -> Result<String, TurnError> {
+    pub(super) async fn helium_medium(self, prompt: &str) -> Result<String, TurnError> {
         self.isolated_turn(Some(prompt)).await
     }
 

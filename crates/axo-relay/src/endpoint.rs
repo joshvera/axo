@@ -49,6 +49,10 @@ impl RelayEndpoint {
         is_loopback(&self.origin)
     }
 
+    pub fn mcp_url(&self) -> String {
+        format!("{}mcp", self.origin)
+    }
+
     pub fn production() -> Self {
         Self::parse(DEFAULT_RELAY_URL).expect("the production relay URL is valid")
     }

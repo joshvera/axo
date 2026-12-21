@@ -1,4 +1,9 @@
-//! Opt-in Unix harness. Keep out of AgentKind::ALL until axod can own headless sessions.
+//! Native Antigravity ACP sessions.
+mod managed;
+pub use managed::{Launch, Session};
+#[cfg(test)]
+use single_turn::TurnError;
+#[cfg(test)]
 mod single_turn;
 #[cfg(test)]
 mod tests;
@@ -8,7 +13,7 @@ use crate::channel::Action;
 pub use crate::channel::{LinkCommands, LinkRequests, command_channel};
 use crate::discovery::{self, AgentVersion, SearchPlaces};
 use crate::vocabulary::{self as events, Emitted};
-use crate::{AgentEvent, Capabilities, CommandResult, Deliveries, QueuedDelivery, RejectReason};
+use crate::{AgentEvent, CommandResult, QueuedDelivery, RejectReason};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,78 +21,27 @@ use std::time::Duration;
 use wire::Connection;
 
 pub const NAME: &str = "antigravity";
-pub const CAPABILITIES: Capabilities = Capabilities {
-    deliveries: Deliveries {
-        steer: false,
-        follow_up: false,
-        interrupt: false,
-    },
-    // Only command IDs can be correlated until transcript entry IDs are available.
-    stop: false,
-    resume_turn: false,
-    models: false,
-    thinking_levels: false,
-    images: false,
-    slash_commands: false,
-    streaming: true,
-};
-
-#[derive(Debug)]
-pub enum TurnError {
-    /// No attempt to write session/prompt.
-    NotSent(io::Error),
-    /// Dispatch started. The provider may have completed or charged for the turn.
-    Indeterminate(io::Error),
-}
-
-impl std::fmt::Display for TurnError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotSent(e) => write!(f, "Helium prompt not sent ({e})"),
-            Self::Indeterminate(e) => write!(f, "Helium outcome indeterminate, do not retry ({e})"),
-        }
-    }
-}
-impl std::error::Error for TurnError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::NotSent(error) | Self::Indeterminate(error) => Some(error),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct Installed {
     executable: PathBuf,
+    #[cfg(test)]
     state_directory: Option<PathBuf>,
     pub version: AgentVersion,
 }
 
 pub async fn discover(home: &Path) -> io::Result<Installed> {
-    let places = SearchPlaces {
-        home: home.into(),
-        path: std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default(),
-        explicit: std::env::var_os("AXO_AGY_EXECUTABLE").map(PathBuf::from),
-    };
-    find(&places).await
+    find(&SearchPlaces::from_environment(crate::AgentKind::Agy, home)).await
 }
 
 async fn find(places: &SearchPlaces) -> io::Result<Installed> {
-    let executable = discovery::search_paths("agy", &[".local/bin"], places)
-        .into_iter()
-        .find(|p| p.is_absolute() && discovery::is_executable_file(p))
-        .ok_or(io::Error::new(io::ErrorKind::NotFound, "agy not found"))?;
-    let output = discovery::version_output(&executable, discovery::VERSION_TIMEOUT).await?;
-    let version = AgentVersion::parse(&output)
-        .filter(|v| v.major == 1 && (v.minor, v.patch) >= (6, 1))
-        .ok_or(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "expected agy 1.x >= 1.6.1",
-        ))?;
+    let discovery::InstalledAgent {
+        executable,
+        version,
+        ..
+    } = discovery::discover(crate::AgentKind::Agy, places, discovery::VERSION_TIMEOUT).await?;
     Ok(Installed {
         executable,
+        #[cfg(test)]
         state_directory: None,
         version,
     })
@@ -97,7 +51,8 @@ impl Installed {
     /// Redirect Gemini state, logs and temporary files into a fresh directory.
     /// Retains HOME and native account access. This does not isolate credentials
     /// or confine tools to the workspace. The caller owns directory cleanup.
-    pub fn with_fresh_state(mut self, directory: &Path) -> io::Result<Self> {
+    #[cfg(test)]
+    fn with_fresh_state(mut self, directory: &Path) -> io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(directory)?;
         self.state_directory = Some(directory.canonicalize()?);
@@ -116,7 +71,8 @@ impl Installed {
         result
     }
 
-    pub async fn run(
+    #[cfg(test)]
+    async fn run(
         &self,
         cwd: &Path,
         requests: LinkRequests,
@@ -132,6 +88,7 @@ impl Installed {
         }
     }
 
+    #[cfg(test)]
     async fn follow(
         &self,
         cwd: &Path,
@@ -142,59 +99,86 @@ impl Installed {
         let cwd = cwd.canonicalize()?;
         let mut connection = Connection::spawn(self, &cwd)?;
         let outcome = async {
-            let capabilities = connection.initialize(self.version).await?;
-            let (session, plan) = connection.new_session(&cwd).await?;
-            let bound = report(AgentEvent::Bound {
-                agent_session_id: session.clone(),
-            });
-            let stream_id = axo_protocol::new_uuid_v4()?;
-            let mut sequence = 0;
-            let mut publish = |event: Emitted| {
-                sequence += 1;
-                report(AgentEvent::Event {
-                    agent_session_id: session.clone(),
-                    stream_id: stream_id.clone(),
-                    sequence,
-                    name: event.name.into(),
-                    data: event.data,
-                })
-            };
-            let reported = bound
-                && publish(events::emit(
-                    "antigravity.entitlement",
-                    json!({
-                        "tier": plan.tier,
-                        "eligible": plan.eligible,
-                        "accountPresent": plan.account_present,
-                        "heliumMedium": plan.helium_medium
-                    }),
-                ));
-            let failure = if !plan.eligible {
-                Some(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "agy session does not confirm Google AI Ultra",
-                ))
-            } else if reported {
-                drive(
-                    &mut connection,
+            let caps = connection.initialize(self.version).await?;
+            let session = connection.open(&cwd, None, &caps, None).await?;
+            connection
+                .follow(
                     &session,
+                    caps["sessionCapabilities"]["close"].is_object(),
                     requests,
-                    &mut publish,
+                    report,
                     before_dispatch,
+                    None,
                 )
-                .await?
-            } else {
-                None
-            };
-            if capabilities["sessionCapabilities"]["close"].is_object() {
-                connection.close_session(&session).await?;
-            }
-            failure.map_or(Ok(()), Err)
+                .await
         }
         .await;
         let closed = connection.close().await;
         outcome.and(closed)
     }
+}
+
+impl Connection {
+    async fn follow(
+        &mut self,
+        session: &str,
+        close: bool,
+        requests: LinkRequests,
+        report: &mut (impl FnMut(AgentEvent) -> bool + Send),
+        before_dispatch: &mut (impl FnMut() -> io::Result<()> + Send),
+        log: Option<&mut managed::Log>,
+    ) -> io::Result<()> {
+        let bound = report(AgentEvent::Bound {
+            agent_session_id: session.to_owned(),
+        });
+        let stream_id = axo_protocol::new_uuid_v4()?;
+        let mut sequence = 0;
+        let mut publish = |event: Emitted| {
+            sequence += 1;
+            report(AgentEvent::Event {
+                agent_session_id: session.to_owned(),
+                stream_id: stream_id.clone(),
+                sequence,
+                name: event.name.into(),
+                data: event.data,
+            })
+        };
+        let mut reported = bound;
+        if log.is_some() {
+            reported &= publish(events::emit("pi.models", json!({"models":self.models()})));
+            if let Some((model, level)) = self.current() {
+                reported &= publish(events::pi_state(NAME, model, level));
+            }
+        }
+        #[cfg(test)]
+        if log.is_none()
+            && let Some(plan) = &self.plan
+        {
+            reported &= publish(events::emit(
+                "antigravity.entitlement",
+                json!({
+                    "tier":plan.tier,"eligible":plan.eligible,"accountPresent":plan.account_present,
+                    "heliumMedium":plan.helium_medium
+                }),
+            ));
+        }
+        let failure = if reported {
+            drive(self, session, requests, &mut publish, before_dispatch, log).await?
+        } else {
+            None
+        };
+        if close {
+            self.close_session(session).await?;
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+struct Pending {
+    text: String,
+    command: Option<axo_protocol::commands::CommandId>,
+    // A follow-up queued behind another prompt already has its admission receipt.
+    reply: Option<tokio::sync::oneshot::Sender<io::Result<CommandResult>>>,
 }
 
 struct Turn {
@@ -207,6 +191,7 @@ struct Turn {
 enum Input {
     Request(Option<crate::channel::Request>),
     Frame(Value),
+    Dispatch,
 }
 
 fn indeterminate() -> io::Error {
@@ -220,27 +205,77 @@ async fn drive(
     mut requests: LinkRequests,
     publish: &mut impl FnMut(Emitted) -> bool,
     before_dispatch: &mut (impl FnMut() -> io::Result<()> + Send),
+    mut log: Option<&mut managed::Log>,
 ) -> io::Result<Option<io::Error>> {
     use CommandResult::{Accepted, Rejected};
     use RejectReason::{Busy, Idle, Invalid};
     let mut active: Option<Turn> = None;
-    let mut dispatched = std::collections::HashSet::new();
+    let mut dispatched = log
+        .as_mut()
+        .map(|log| std::mem::take(&mut log.seen))
+        .unwrap_or_default();
+    let mut queue = std::collections::VecDeque::<Pending>::new();
     let mut failure = None;
     let mut id = 2;
     loop {
         let deadline = active.as_ref().and_then(|t| t.cancelling);
-        let input = tokio::select! {
-            _ = async {
-                if let Some(at) = deadline {
-                    tokio::time::sleep_until(at).await;
+        let input = if active.is_none() && !queue.is_empty() {
+            Input::Dispatch
+        } else {
+            tokio::select! {
+                _ = async {
+                    if let Some(at) = deadline {
+                        tokio::time::sleep_until(at).await;
+                    }
+                }, if deadline.is_some() => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "agy did not finish cancellation"));
                 }
-            }, if deadline.is_some() => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "agy did not finish cancellation"));
+                request = requests.0.recv() => Input::Request(request),
+                frame = connection.read() => Input::Frame(frame?),
             }
-            request = requests.0.recv() => Input::Request(request),
-            frame = connection.read() => Input::Frame(frame?),
         };
         match input {
+            Input::Dispatch => {
+                let Some(Pending {
+                    text,
+                    command,
+                    reply,
+                }) = queue.pop_front()
+                else {
+                    continue;
+                };
+                connection.before_prompt(session).await?;
+                if reply.as_ref().is_some_and(|sender| sender.is_closed()) {
+                    continue;
+                }
+                let prompt = match log.as_mut() {
+                    Some(log) => log.begin(command.as_ref(), &text)?,
+                    None => text.clone(),
+                };
+                before_dispatch()?;
+                id += 1;
+                connection
+                    .prompt(id, session, &prompt)
+                    .await
+                    .map_err(|_| indeterminate())?;
+                active = Some(Turn {
+                    id,
+                    command,
+                    text: String::new(),
+                    cancelling: None,
+                });
+                if reply.is_some_and(|sender| sender.send(Ok(Accepted)).is_err()) {
+                    failure = Some(indeterminate());
+                    break;
+                }
+                if !publish(events::emit("agent.start", json!({})))
+                    || !events::whole_message(events::user_message(&text))
+                        .into_iter()
+                        .all(&mut *publish)
+                {
+                    break;
+                }
+            }
             Input::Request(None) => break,
             Input::Request(Some(mut request)) => {
                 if request.reply.is_closed() {
@@ -259,7 +294,10 @@ async fn drive(
                     } => {
                         if text.trim().is_empty()
                             || !attachments.is_empty()
-                            || !matches!(delivery, None | Some(QueuedDelivery::Turn))
+                            || !matches!(
+                                delivery,
+                                None | Some(QueuedDelivery::Turn | QueuedDelivery::FollowUp)
+                            )
                         {
                             Rejected(Invalid)
                         } else if command_id
@@ -267,39 +305,43 @@ async fn drive(
                             .is_some_and(|key| dispatched.contains(key))
                         {
                             Rejected(RejectReason::Stale)
-                        } else if active.is_some() {
+                        } else if active.is_some() && delivery != Some(QueuedDelivery::FollowUp)
+                            || queue.len() >= 32
+                        {
                             Rejected(Busy)
                         } else {
-                            connection.before_prompt(session).await?;
-                            if request.reply.is_closed() {
-                                continue;
-                            }
-                            before_dispatch()?;
-                            id += 1;
-                            connection
-                                .prompt(id, session, &text)
-                                .await
-                                .map_err(|_| indeterminate())?;
+                            let reply = if active.is_some() {
+                                if request.reply.send(Ok(Accepted)).is_err() {
+                                    continue;
+                                }
+                                None
+                            } else {
+                                Some(request.reply)
+                            };
                             dispatched.extend(command_id.iter().cloned());
-                            active = Some(Turn {
-                                id,
+                            queue.push_back(Pending {
+                                text,
                                 command: command_id,
-                                text: String::new(),
-                                cancelling: None,
+                                reply,
                             });
-                            if request.reply.is_closed() {
-                                failure = Some(indeterminate());
-                                break;
-                            }
-                            if !publish(events::emit("agent.start", json!({})))
-                                || !events::whole_message(events::user_message(&text))
-                                    .into_iter()
-                                    .all(&mut *publish)
-                            {
-                                break;
-                            }
-                            Accepted
+                            continue;
                         }
+                    }
+                    Action::Stop(ref target)
+                        if queue.iter().any(|pending| {
+                            pending
+                                .command
+                                .as_ref()
+                                .is_some_and(|id| target.command_ids().contains(id))
+                        }) =>
+                    {
+                        queue.retain(|pending| {
+                            !pending
+                                .command
+                                .as_ref()
+                                .is_some_and(|id| target.command_ids().contains(id))
+                        });
+                        Accepted
                     }
                     Action::Stop(ref target)
                         if !active
@@ -327,17 +369,43 @@ async fn drive(
                     }
                     Action::SetModel { .. } if active.is_some() => Rejected(Busy),
                     Action::SetModel {
-                        model: Some((provider, model)),
-                        thinking_level: Some(effort),
-                    } if provider == NAME && connection.offers("model", &model) => {
+                        model,
+                        thinking_level,
+                    } if model.is_some() || thinking_level.is_some() => {
+                        let current = connection.current();
+                        let requested = match model {
+                            Some((provider, id))
+                                if provider == NAME && connection.offers("model", &id) =>
+                            {
+                                Some(id)
+                            }
+                            None => current.map(|(id, _)| id.to_owned()),
+                            _ => None,
+                        };
+                        let Some(model) = requested else {
+                            let _ = request.reply.send(Ok(Rejected(Invalid)));
+                            continue;
+                        };
                         // Changing model can reset the effort and its allowed values.
                         // A partial or unconfirmed switch must end this link before another turn.
                         tokio::select! {
                             biased;
                             _ = request.reply.closed()=>return Err(indeterminate()),
-                            result=connection.configure(&mut id,session,&model,&effort)=>result?,
+                            result=connection.configure(&mut id,session,&model,thinking_level.as_deref())=>result?,
                         }
-                        if !publish(events::pi_state(NAME, &model, &effort)) {
+                        let (_, effort) = connection.current().ok_or_else(wire::invalid)?;
+                        if let Some(log) = log.as_mut() {
+                            log.selected(&model, effort)?;
+                        }
+                        if log.is_some()
+                            && !publish(events::emit(
+                                "pi.models",
+                                json!({"models":connection.models()}),
+                            ))
+                        {
+                            break;
+                        }
+                        if !publish(events::pi_state(NAME, &model, effort)) {
                             break;
                         }
                         Accepted
@@ -357,7 +425,7 @@ async fn drive(
                     failure = Some(error);
                     break;
                 }
-                if !receive(frame, session, &mut active, publish)? {
+                if !receive(frame, session, &mut active, publish, log.as_deref_mut())? {
                     break;
                 }
             }
@@ -391,6 +459,7 @@ fn receive(
     session: &str,
     active: &mut Option<Turn>,
     publish: &mut impl FnMut(Emitted) -> bool,
+    log: Option<&mut managed::Log>,
 ) -> io::Result<bool> {
     if let Some(method) = frame.get("method") {
         if method != "session/update" || frame["params"]["sessionId"] != session {
@@ -430,6 +499,9 @@ fn receive(
         let turn = active.take().ok_or_else(wire::invalid)?;
         let result = wire::response(frame, turn.id)?;
         let reason = result["stopReason"].as_str().ok_or_else(wire::invalid)?;
+        if let Some(log) = log {
+            log.finish(&turn, reason)?;
+        }
         if !turn.text.is_empty() && !publish(events::message_end(&turn.text)) {
             return Ok(false);
         }

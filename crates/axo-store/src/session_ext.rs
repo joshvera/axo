@@ -470,16 +470,30 @@ pub fn attach_compute_to_session(
 ) -> io::Result<StoredSession> {
     let sid = session_id.to_string();
     let tx = database.transaction().map_err(io::Error::other)?;
-    let initial_pwd: PathBuf = tx
+    let (initial_pwd, previous, bound) = tx
         .query_row(
-            "SELECT initial_pwd FROM sessions WHERE id = ?",
+            "SELECT initial_pwd, agent, agent_conversation IS NOT NULL FROM sessions WHERE id = ?",
             params![&sid],
-            |row| row.get::<_, String>(0),
+            |row| {
+                Ok((
+                    PathBuf::from(row.get::<_, String>(0)?),
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )
         .optional()
         .map_err(io::Error::other)?
-        .map(PathBuf::from)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session does not exist"))?;
+    if bound
+        && previous != agent.as_str()
+        && (previous == AgentKind::Agy.as_str() || agent == AgentKind::Agy)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot reuse another harness's native conversation",
+        ));
+    }
 
     tx.execute(
         "UPDATE sessions

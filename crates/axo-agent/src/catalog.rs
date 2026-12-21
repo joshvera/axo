@@ -26,6 +26,15 @@ pub enum CatalogError {
 pub async fn models(home: &Path, agent: AgentKind) -> Result<Vec<PiModelInfo>, CatalogError> {
     static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let slot = PROBES.try_acquire().map_err(|_| CatalogError::Busy)?;
+    if agent == AgentKind::Agy {
+        let installed = crate::antigravity::discover(home)
+            .await
+            .map_err(|_| CatalogError::NotInstalled)?;
+        return installed
+            .catalog(home)
+            .await
+            .map_err(|_| CatalogError::Failed);
+    }
     let binary = discovery::find(
         agent,
         &discovery::SearchPlaces::from_environment(agent, home),
@@ -45,6 +54,7 @@ pub async fn models(home: &Path, agent: AgentKind) -> Result<Vec<PiModelInfo>, C
 
 async fn read_models(binary: &Path, home: &Path, agent: AgentKind) -> io::Result<Vec<PiModelInfo>> {
     let args: &[&str] = match agent {
+        AgentKind::Agy => return Err(io::ErrorKind::Unsupported.into()),
         AgentKind::Pi => &["--no-extensions", "--list-models"],
         AgentKind::OpenCode => &["models"],
         AgentKind::Codex => &["app-server", "--listen", "stdio://"],
@@ -160,7 +170,7 @@ async fn read_models(binary: &Path, home: &Path, agent: AgentKind) -> io::Result
     result
 }
 
-fn model(
+pub(crate) fn model(
     provider: &str,
     id: &str,
     name: &str,

@@ -35,6 +35,7 @@ pub fn response(mut frame: Value, id: u64) -> io::Result<Value> {
 
 // Never publish raw account metadata, upgrade URLs, or provider-supplied
 // names. Only exact known pairs map to static labels.
+#[cfg(test)]
 pub struct Entitlement {
     pub tier: &'static str,
     pub eligible: bool,
@@ -42,6 +43,7 @@ pub struct Entitlement {
     pub helium_medium: bool,
 }
 
+#[cfg(test)]
 impl Entitlement {
     fn from_session(result: &Value) -> Self {
         let meta = &result["_meta"]["antigravity"];
@@ -85,11 +87,26 @@ pub struct Connection {
     reader: BufReader<ChildStdout>,
     partial: Vec<u8>,
     options: Value,
+    #[cfg(test)]
+    pub plan: Option<Entitlement>,
 }
 
 impl Connection {
     pub fn spawn(installed: &Installed, cwd: &Path) -> io::Result<Self> {
+        Self::spawn_with(installed, cwd, &[])
+    }
+
+    pub fn pid(&self) -> io::Result<u32> {
+        self.child.id().ok_or(io::ErrorKind::BrokenPipe.into())
+    }
+
+    pub fn spawn_with(
+        installed: &Installed,
+        cwd: &Path,
+        environment: &[(&str, std::path::PathBuf)],
+    ) -> io::Result<Self> {
         let mut command = Command::new(installed.executable());
+        #[cfg(test)]
         if installed.state_directory.is_some() {
             command.env_clear();
             for key in ["HOME", "USER", "PATH", "LANG"] {
@@ -98,13 +115,14 @@ impl Connection {
                 }
             }
         }
-        command.args([
-            "acp",
-            "--stdio",
-            "--sandbox",
-            "--disable-telemetry",
-            "--include-default-customizations=false",
-        ]);
+        command
+            .envs(environment.iter().map(|(key, value)| (key, value)))
+            .env("PWD", cwd);
+        command.args(["acp", "--stdio", "--sandbox", "--disable-telemetry"]);
+        if environment.is_empty() {
+            command.arg("--include-default-customizations=false");
+        }
+        #[cfg(test)]
         if let Some(directory) = &installed.state_directory {
             command
                 .env("TMPDIR", directory)
@@ -129,6 +147,8 @@ impl Connection {
             reader,
             partial: vec![],
             options: Value::Null,
+            #[cfg(test)]
+            plan: None,
         })
     }
 
@@ -319,21 +339,77 @@ impl Connection {
         Ok(result["agentCapabilities"].take())
     }
 
-    pub async fn new_session(&mut self, cwd: &Path) -> io::Result<(String, Entitlement)> {
-        let result = self
-            .request(
-                2,
-                "session/new",
-                json!({"cwd":cwd.to_str().ok_or(io::ErrorKind::InvalidInput)?,"mcpServers":[]}),
-            )
-            .await?;
+    pub async fn open(
+        &mut self,
+        cwd: &Path,
+        previous: Option<&str>,
+        caps: &Value,
+        url: Option<&str>,
+    ) -> io::Result<String> {
+        let mut servers = vec![];
+        if let Some(url) = url
+            && caps["mcpCapabilities"]["http"] == true
+        {
+            servers.push(json!({"type":"http","name":"axo","url":url,"headers":[]}));
+        }
+        let mut params =
+            json!({"cwd":cwd.to_str().ok_or(io::ErrorKind::InvalidInput)?,"mcpServers":servers});
+        let method = if let Some(session) = previous {
+            if caps["loadSession"] != true {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            params["sessionId"] = json!(session);
+            "session/load"
+        } else {
+            "session/new"
+        };
+        let result = self.request(2, method, params).await?;
         self.options = result["configOptions"].clone();
-        let session = result["sessionId"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
+        let session = previous
+            .or_else(|| result["sessionId"].as_str())
+            .filter(|s| !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
             .ok_or_else(invalid)?;
-        Ok((session, Entitlement::from_session(&result)))
+        if result.get("sessionId").is_some_and(|id| id != session) {
+            return Err(invalid());
+        }
+        #[cfg(test)]
+        {
+            self.plan = Some(Entitlement::from_session(&result));
+        }
+        Ok(session.to_owned())
+    }
+
+    pub fn current(&self) -> Option<(&str, &str)> {
+        selection(&self.options).ok()
+    }
+
+    pub fn models(&self) -> Vec<axo_protocol::PiModelInfo> {
+        let Some(entries) = self.option("model").and_then(|v| v["options"].as_array()) else {
+            return vec![];
+        };
+        entries
+            .iter()
+            .filter_map(|v| {
+                let id = v["value"].as_str()?;
+                let levels = if self.option("model")?["currentValue"] == id {
+                    self.option("thought_level")
+                        .and_then(|v| v["options"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| serde_json::from_value(v["value"].clone()).ok())
+                        .collect()
+                } else {
+                    vec![]
+                };
+                crate::catalog::model(
+                    crate::antigravity::NAME,
+                    id,
+                    v["name"].as_str().unwrap_or(id),
+                    levels,
+                )
+            })
+            .take(300)
+            .collect()
     }
 
     fn option(&self, key: &str) -> Option<&Value> {
@@ -354,9 +430,11 @@ impl Connection {
         id: &mut u64,
         session: &str,
         model: &str,
-        effort: &str,
+        effort: Option<&str>,
     ) -> io::Result<()> {
-        for (key, value) in [("model", model), ("thought_level", effort)] {
+        for (key, value) in
+            std::iter::once(("model", model)).chain(effort.map(|level| ("thought_level", level)))
+        {
             if !self.offers(key, value) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,

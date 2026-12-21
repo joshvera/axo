@@ -1,0 +1,256 @@
+//! Only the external ACP executable is simulated.
+use crate::agents::service::{self, CreateParams, PromptParams, SubmissionParams};
+use crate::test_support::Fixture;
+use axo_managed_agents::{Principal, Submission, SubmissionState};
+use axo_protocol::{SessionId, ThinkingLevel, agent::AgentKind};
+use std::{fs, os::unix::fs::PermissionsExt};
+
+const PEER: &str = r#"#!/usr/bin/env python3
+import os, json, sys
+if sys.argv[1:]==["--version"]:
+    print("1.6.1")
+    sys.exit()
+assert sys.argv[1:]==["acp","--stdio","--sandbox","--disable-telemetry"]
+def log(value):
+    with open("agy.log","a") as file: print(value,file=file)
+def send(**values):
+    print(json.dumps(dict(jsonrpc="2.0",**values)),flush=True)
+def reply(**values):
+    send(id=req["id"],result=values)
+model,level="neon","high"
+def options():
+    return [dict(id="model",currentValue=model,options=[dict(value="neon"),dict(value="gemini-helium")]),
+            dict(id="thought_level",currentValue=level,options=[dict(value="medium"),dict(value="high")])]
+for line in sys.stdin:
+    req=json.loads(line)
+    m=req["method"]
+    p=req["params"]
+    if m=="initialize":
+        reply(protocolVersion=1,agentInfo=dict(name="Antigravity ACP Server",version="1.6.1"),
+            agentCapabilities=dict(loadSession=True,mcpCapabilities=dict(http=True),sessionCapabilities=dict(close=dict())))
+    elif m in ["session/new","session/load"]:
+        assert p["cwd"]==os.getcwd()
+        assert p["mcpServers"]==[dict(type="http",name="axo",url="http://127.0.0.1:9/mcp",headers=[])]
+        assert os.environ["AXO_SESSION_CONTEXT"]
+        log(m)
+        if m=="session/new":reply(sessionId="native",configOptions=options())
+        else:
+            assert p["sessionId"]=="native"
+            model,level="gemini-helium",("high" if os.path.exists("drift") else "medium")
+            reply(configOptions=options())
+    elif m=="session/set_config_option":
+        if p["configId"]=="model":model=p["value"]
+        else:level=p["value"]
+        reply(configOptions=options())
+    elif m=="session/prompt":
+        assert p["sessionId"]=="native" and (model,level)==("gemini-helium","medium")
+        text=p["prompt"][0]["text"]
+        assert "http://127.0.0.1:9/mcp" in text
+        name=text.splitlines()[-1]
+        log(name)
+        if name=="first":
+            assert "role: None" in text
+            with open("gate","rb") as gate:gate.read(1)
+        if name=="second":
+            assert "role: Member" in text and "editable sentinel" not in text
+        if name=="lost":sys.exit()
+        send(method="session/update",params=dict(sessionId="native",update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text="answer "+name))))
+        reply(stopReason="end_turn")
+    elif m=="session/close":
+        log("close")
+        reply()
+    else:raise AssertionError(m)
+"#;
+
+async fn prompt(f: &Fixture, id: SessionId, text: &str) -> (Submission, bool) {
+    let response = service::prompt(
+        &f.core,
+        &Principal::Person,
+        PromptParams {
+            agent_id: id.to_string(),
+            request_id: format!("request-{text}"),
+            text: text.into(),
+            delivery: None,
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("prompt {text} failed: {e:?}, record {:?}", f.listed(id)));
+    (
+        serde_json::from_value(response["submission"].clone()).unwrap(),
+        response["duplicate"] == true,
+    )
+}
+
+async fn result(f: &Fixture, id: SessionId, sub: &Submission) -> Submission {
+    let response = service::submission(
+        &f.core,
+        &Principal::Person,
+        SubmissionParams {
+            agent_id: id.to_string(),
+            submission_id: sub.id.as_str().into(),
+            wait_ms: Some(5000),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::from_value(response["submission"].clone()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_agy_turns() {
+    // Isolate executable discovery without mutating the test process environment.
+    if std::env::var_os("AXO_TEST_AGY_WORKER").is_none() {
+        let root = crate::test_support::test_directory("agy-peer");
+        fs::create_dir_all(&root).unwrap();
+        let peer = root.join("agy");
+        fs::write(&peer, PEER).unwrap();
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("AXO_TEST_AGY_WORKER", "1")
+            .env("AXO_AGY_EXECUTABLE", &peer)
+            .args(["--exact", "agents::agy::managed_agy_turns", "--nocapture"])
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let peer = std::env::var_os("AXO_AGY_EXECUTABLE").unwrap();
+    assert_eq!(fs::read_to_string(peer).unwrap(), PEER);
+    let mut f = Fixture::new().await;
+    let gate = f.directory.join("gate");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate)
+        .unwrap();
+    let created = service::create(
+        &f.core,
+        &Principal::Person,
+        CreateParams {
+            idempotency_key: "agy-create".into(),
+            harness: "agy".into(),
+            workspace: Some(f.directory.display().to_string()),
+            name: None,
+            emoji: None,
+            session_id: None,
+            model: None,
+            instructions: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["agent"]["harness"], "agy");
+    let id = SessionId::parse(created["agent"]["id"].as_str().unwrap()).unwrap();
+    f.wait_for_pi(id).await;
+    assert!(
+        crate::ops::pi_models(&f.core, id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.id == "gemini-helium")
+    );
+    crate::ops::set_model(
+        &f.core,
+        id,
+        Some(("antigravity".into(), "gemini-helium".into())),
+        Some(ThinkingLevel::Medium),
+    )
+    .await
+    .unwrap();
+    let invalid = crate::ops::set_model(
+        &f.core,
+        id,
+        Some(("antigravity".into(), "missing".into())),
+        Some(ThinkingLevel::Medium),
+    )
+    .await;
+    assert!(invalid.is_err());
+    let unsupported = service::prompt(
+        &f.core,
+        &Principal::Person,
+        PromptParams {
+            agent_id: id.to_string(),
+            request_id: "request-first".into(),
+            text: "first".into(),
+            delivery: Some(axo_managed_agents::Delivery::Steer),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unsupported.code, axo_managed_agents::ErrorCode::Unsupported);
+    let (first, _) = prompt(&f, id, "first").await;
+    let trace = f.directory.join("agy.log");
+    f.until("first prompt", || {
+        fs::read_to_string(&trace).unwrap().contains("first")
+    })
+    .await;
+    let (second, _) = prompt(&f, id, "second").await;
+    assert_eq!(second.state, SubmissionState::Queued);
+    let path = crate::session_context::path(&f.core, id);
+    crate::session_context::apply(
+        &path,
+        crate::session_context::Assignment {
+            role: crate::session_context::Role::Member,
+            revision: 1,
+            project_id: Some(SessionId::new_v4().unwrap()),
+            project_name: Some("test".into()),
+            instructions: Some("editable sentinel".into()),
+        },
+    )
+    .unwrap();
+    std::io::Write::write_all(&mut writer, b"x").unwrap();
+    for (sub, text) in [(first, "first"), (second, "second")] {
+        let done = result(&f, id, &sub).await;
+        assert_eq!(done.state, SubmissionState::Completed, "{done:?}");
+        assert_eq!(done.reply.unwrap().text, format!("answer {text}"));
+    }
+    f.restart().await;
+    assert_eq!(f.listed(id).unwrap().agent, AgentKind::Agy);
+    let (third, _) = prompt(&f, id, "third").await;
+    assert_eq!(
+        result(&f, id, &third).await.reply.unwrap().text,
+        "answer third"
+    );
+    let (lost, _) = prompt(&f, id, "lost").await;
+    let failed = result(&f, id, &lost).await;
+    assert_eq!(failed.state, SubmissionState::Failed);
+    assert_eq!(failed.error.unwrap().code, "indeterminate");
+    fs::write(f.directory.join("drift"), "").unwrap();
+    f.restart().await;
+    f.until("a changed effort must prevent rebinding", || {
+        f.listed(id)
+            .is_some_and(|row| row.status == axo_protocol::SessionStatus::Unavailable)
+    })
+    .await;
+    let (duplicate, reused) = prompt(&f, id, "lost").await;
+    assert!(reused);
+    assert_eq!(duplicate.id, lost.id);
+    crate::sessions::close(&f.core, id).await.unwrap();
+    let archived = service::get(
+        &f.core,
+        &Principal::Person,
+        service::GetParams {
+            agent_id: id.to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(archived["agent"]["harness"], "agy");
+    assert!(
+        crate::sessions::attach_compute(&f.core, id, AgentKind::Pi, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs::read_to_string(trace).unwrap(),
+        "session/new\nfirst\nsecond\nclose\nsession/load\nthird\nlost\nsession/load\n"
+    );
+}

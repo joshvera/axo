@@ -196,7 +196,7 @@ close()
                 );
                 assert_eq!(
                     commands
-                        .send_message("later", Some(QueuedDelivery::FollowUp), None, &[], WAIT)
+                        .send_message("later", Some(QueuedDelivery::Steer), None, &[], WAIT)
                         .await
                         .unwrap(),
                     Rejected(RejectReason::Invalid)
@@ -302,6 +302,27 @@ async fn incompatible_override_cannot_fall_back_to_installed_agent() {
         find(&places).await.unwrap_err().kind(),
         io::ErrorKind::Unsupported
     );
+}
+
+#[tokio::test]
+async fn catalog_uses_offered_options_without_prompting_or_assuming_a_tier() {
+    let (home, installed) = Fixture::install(
+        r#"
+send(id=new["id"],result=dict(sessionId="s",_meta=dict(),configOptions=[
+    dict(id="model",currentValue="neon",options=[dict(value="neon"),dict(value="gemini-helium")]),
+    dict(id="thought_level",currentValue="high",options=[dict(value="high")])]))
+close()
+"#,
+    )
+    .await;
+    let models = installed.catalog(&home.0).await.unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(
+        models[0].thinking_levels,
+        [axo_protocol::ThinkingLevel::High]
+    );
+    assert_eq!(models[1].id, "gemini-helium");
+    assert!(models[1].thinking_levels.is_empty());
 }
 
 const HELIUM: (&str, &str) = ("antigravity", "gemini-helium");
@@ -626,7 +647,7 @@ async fn stop_rejects_stale_and_unmapped_records_and_only_accepts_current_comman
     commands.shutdown(WAIT).await.unwrap();
     timeout(WAIT, task).await.unwrap().unwrap();
     assert!(home.0.join("drained").exists());
-    let caps = serde_json::to_value(CAPABILITIES).unwrap();
+    let caps = serde_json::to_value(crate::AgentKind::Agy.capabilities()).unwrap();
     assert_eq!(
         caps["stop"], false,
         "entry-targeted stops need transcript mapping"
@@ -792,7 +813,7 @@ if not {during}:
 }
 
 #[tokio::test]
-async fn missing_managed_or_contradictory_entitlement_blocks_generation_without_pii() {
+async fn non_ultra_tiers_are_redacted_and_can_prompt() {
     for tier in [
         "None",
         "dict(id='ws-gemini-teams-premium-tier',name='Gemini Teams Premium')",
@@ -803,8 +824,12 @@ async fn missing_managed_or_contradictory_entitlement_blocks_generation_without_
 meta=dict(antigravity=dict(tier={tier},account=dict(email="sensitive@example.invalid")))
 send(id=new["id"],result=dict(sessionId="s",_meta=meta))
 msg=read()
-if msg["method"]=="session/prompt":open("sent","w").close()
-elif msg["method"]=="session/close":send(id=msg["id"],result=dict())
+assert msg["method"]=="session/prompt"
+open("sent","w").close()
+send(id=msg["id"],result=dict(stopReason="end_turn"))
+last=read()
+if last["method"]=="session/cancel":last=read()
+send(id=last["id"],result=dict())
 "#
         );
         let (home, commands, mut events, task) = Fixture::start(&script).await;
@@ -814,10 +839,10 @@ elif msg["method"]=="session/close":send(id=msg["id"],result=dict())
         drop(commands);
         timeout(WAIT, task).await.unwrap().unwrap();
         assert!(
-            !home.0.join("sent").exists(),
-            "sent a prompt with tier {tier}"
+            home.0.join("sent").exists(),
+            "missing prompt with tier {tier}"
         );
-        assert_ne!(result.ok(), Some(Accepted));
+        assert_eq!(result.ok(), Some(Accepted));
         let mut evidence = false;
         while let Some(event) = events.recv().await {
             assert!(!format!("{event:?}").contains("sensitive"));

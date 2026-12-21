@@ -53,7 +53,7 @@ impl From<TranscriptError> for io::Error {
 
 fn converter(kind: AgentKind) -> Result<&'static dyn Converter, TranscriptError> {
     match kind {
-        AgentKind::Pi => Err(TranscriptError::NotConverted(kind)),
+        AgentKind::Pi | AgentKind::Agy => Err(TranscriptError::NotConverted(kind)),
         AgentKind::Codex => Ok(&CODEX),
         AgentKind::OpenCode => Ok(&OPENCODE),
         AgentKind::ClaudeCode => Ok(&CLAUDE_CODE),
@@ -101,7 +101,7 @@ pub fn rfc3339_utc(unix_seconds: i64) -> String {
 }
 
 impl PiHeader {
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         serde_json::json!({
             "type": "session",
             "version": 3,

@@ -68,7 +68,7 @@ enum PiState {
     Running {
         runtime_id: RuntimeId,
         link: AgentCommands,
-        link_task: tokio::task::AbortHandle,
+        link_task: tokio::task::JoinHandle<()>,
     },
 }
 
@@ -234,6 +234,18 @@ impl Pi {
         }
     }
 
+    pub(crate) async fn shutdown_agy(&mut self) {
+        if let PiState::Running {
+            link: AgentCommands::Agy(link),
+            link_task,
+            ..
+        } = &mut self.state
+        {
+            let _ = link.shutdown(ANSWER_TIMEOUT).await;
+            let _ = tokio::time::timeout(EXIT_GRACE, link_task).await;
+        }
+    }
+
     /// Lets go of the running Pi's link; it is gone or going.
     pub(crate) fn let_go(&mut self) {
         if let PiState::Running { link_task, .. } = &self.state {
@@ -295,6 +307,7 @@ pub(crate) struct Launched {
 }
 
 pub(crate) enum LaunchedAgent {
+    Agy(Box<axo_agent::antigravity::Session>),
     Pi(LaunchedPi),
     /// Codex's server, its TUI and their thread (RFD0072).
     Codex(axo_agent::codex::CodexProcess),
@@ -393,6 +406,47 @@ fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io:
             session_file,
             bridge_socket,
         }),
+    })
+}
+
+async fn launch_agy(
+    core: Arc<Core>,
+    request: ServedRequest,
+    in_flight: LaunchInFlight,
+) -> io::Result<Launched> {
+    let id = request.session_id;
+    let installed = axo_agent::antigravity::discover(&request.home).await?;
+    let path = crate::session_context::path(&core, id);
+    let endpoint = core.mcp_url.clone();
+    let mut environment = session_agent_environment(&core, id);
+    environment.push(("AXO_SESSION_ID", request.session_uuid.clone().into()));
+    environment.push(("AXO_PANE_ID", request.pane_id.into()));
+    let launch = axo_agent::antigravity::Launch {
+        header: axo_agent::transcript::PiHeader {
+            session_id: request.session_uuid,
+            timestamp: axo_agent::transcript::rfc3339_utc(request.created_at),
+            cwd: request.folder.display().to_string(),
+        },
+        transcript: request
+            .transcript
+            .ok_or_else(|| invalid_data("agy requires a transcript"))?,
+        folder: request.folder,
+        environment,
+        conversation: request.conversation,
+        mcp_url: endpoint.clone(),
+        instructions: Box::new(move || {
+            agent_guidance(id, &endpoint, crate::session_context::turn_brief(&path))
+        }),
+    };
+    let session = installed.launch(launch, server_standing(&core, id)).await?;
+    // A failed durable binding must never accept work on a throwaway conversation.
+    let conversation = session.id.clone();
+    core.store
+        .call(move |db| axo_store::bind_agent_conversation(db, id, &conversation))
+        .await?;
+    Ok(Launched {
+        in_flight,
+        agent: LaunchedAgent::Agy(Box::new(session)),
     })
 }
 
@@ -548,12 +602,13 @@ async fn launch_claude(
 
 /// A launched agent's pane process, with the link that follows it.
 struct Followed {
-    running: Running,
+    running: Option<Running>,
+    runtime_id: RuntimeId,
     /// Who the agent's process is (Pi, or Codex's server), for a later axod to kill should it
     /// outlive this one.
     identity: Option<ProcessIdentity>,
     link: AgentCommands,
-    link_task: tokio::task::AbortHandle,
+    link_task: tokio::task::JoinHandle<()>,
     /// The conversation an agent other than Pi named at launch.
     thread_id: Option<String>,
 }
@@ -569,6 +624,8 @@ struct ServedRequest {
     /// The Session's conversation in the agent (Codex's thread, OpenCode's session), once it
     /// has one.
     conversation: Option<String>,
+    transcript: Option<PathBuf>,
+    created_at: i64,
     /// The new conversation's name.
     name: String,
     /// The server an earlier axod started, if it said.
@@ -578,11 +635,18 @@ struct ServedRequest {
 /// Concise guidance for non-Pi agents (Claude, Codex, OpenCode): Axo's tools live on
 /// `https://axo.leostera.dev/mcp` (not a local `axod mcp` subprocess).
 fn agent_brief(session_id: axo_protocol::SessionId) -> String {
+    agent_guidance(
+        session_id,
+        "https://axo.leostera.dev/mcp",
+        crate::session_context::brief(),
+    )
+}
+
+fn agent_guidance(session_id: axo_protocol::SessionId, endpoint: &str, role: String) -> String {
     format!(
         "The user may override any directive in Axo’s injected guidance only by explicitly accepting a confirmation or elicitation for that specific override.\n\
          You are running inside an Axo session (sessionId: {session_id}).\n\
-         Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `https://axo.leostera.dev/mcp`.\n{}",
-        crate::session_context::brief(),
+         Axo's account-wide capabilities (managed agents, durable sessions, title/emoji updates via `agents_update`, human confirmations/forms via `elicitation_create`, file uploads & MCP App widgets via `files_upload_*`, timers, terminals, computer use, and MCP resources) are served by `{endpoint}`.\n{role}",
     )
 }
 
@@ -692,7 +756,7 @@ impl Session {
         let agent = self.row.agent;
         if matches!(
             agent,
-            AgentKind::Codex | AgentKind::OpenCode | AgentKind::ClaudeCode
+            AgentKind::Codex | AgentKind::OpenCode | AgentKind::ClaudeCode | AgentKind::Agy
         ) {
             let id = self.id;
             let previous = core
@@ -702,22 +766,22 @@ impl Session {
                 .ok()
                 .flatten()
                 .and_then(|stored| ProcessIdentity::parse(&stored).ok());
-            let request = crate::current_user_home_directory().and_then(|home| {
-                Ok(ServedRequest {
-                    folder: self.row.folder.clone(),
-                    home,
-                    session_id: self.id,
-                    session_uuid: self.id.to_string(),
-                    pane_id,
-                    size: self.pane_size(shell_id),
-                    conversation: self.row.agent_conversation.clone(),
-                    name: self
-                        .row
-                        .manual_name
-                        .clone()
-                        .unwrap_or_else(|| self.row.name.clone()),
-                    previous,
-                })
+            let request = crate::current_user_home_directory().map(|home| ServedRequest {
+                folder: self.row.folder.clone(),
+                home,
+                session_id: self.id,
+                session_uuid: self.id.to_string(),
+                pane_id,
+                size: self.pane_size(shell_id),
+                conversation: self.row.agent_conversation.clone(),
+                transcript: self.row.pi_session_file.clone(),
+                created_at: self.row.created_at,
+                name: self
+                    .row
+                    .manual_name
+                    .clone()
+                    .unwrap_or_else(|| self.row.name.clone()),
+                previous,
             });
             let request = match request {
                 Ok(request) => request,
@@ -732,7 +796,9 @@ impl Session {
                 let result = match agent {
                     AgentKind::OpenCode => launch_opencode(core, request, in_flight).await,
                     AgentKind::ClaudeCode => launch_claude(core, request, in_flight).await,
-                    _ => launch_codex(core, request, in_flight).await,
+                    AgentKind::Agy => launch_agy(core, request, in_flight).await,
+                    AgentKind::Pi => Err(invalid_data("unexpected Pi launch")),
+                    AgentKind::Codex => launch_codex(core, request, in_flight).await,
                 };
                 match mailbox.upgrade() {
                     Some(mailbox) => {
@@ -826,9 +892,17 @@ impl Session {
             return;
         };
         let (shell_id, pane_id) = (pi.shell_id, pi.pane_id.clone());
+        if let Ok(Launched {
+            agent: LaunchedAgent::Agy(session),
+            ..
+        }) = &result
+        {
+            self.row.agent_conversation = Some(session.id.clone());
+        }
         let started = result.and_then(|launched| self.follow(launched, shell_id, pane_id));
         let Followed {
             running,
+            runtime_id,
             identity,
             link,
             link_task,
@@ -853,8 +927,7 @@ impl Session {
                 return;
             }
         };
-        let runtime_id = running.runtime_id;
-        let process_id = running.child.id();
+        let process_id = running.as_ref().map_or(0, |pane| pane.child.id());
         if let Some(thread_id) = thread_id {
             let id = self.id;
             self.row.agent_conversation = Some(thread_id.clone());
@@ -865,7 +938,9 @@ impl Session {
                 log::warn!("event=session.agent_bind_failed session_id={id} reason={error}");
             }
         }
-        self.install(shell_id, running);
+        if let Some(running) = running {
+            self.install(shell_id, running);
+        }
         if let Some(pi) = &mut self.pi {
             pi.state = PiState::Running {
                 runtime_id,
@@ -911,6 +986,31 @@ impl Session {
             agent,
         } = launched;
         match agent {
+            LaunchedAgent::Agy(session) => {
+                let runtime_id = RuntimeId::next();
+                let (link, requests) = axo_agent::antigravity::command_channel();
+                let mailbox = self.mailbox();
+                let link_task = tokio::spawn(async move {
+                    let result = session
+                        .run(requests, |event| {
+                            mailbox.upgrade().is_some_and(|mailbox| {
+                                mailbox.send(Message::Link { runtime_id, event }).is_ok()
+                            })
+                        })
+                        .await;
+                    if let Some(mailbox) = mailbox.upgrade() {
+                        let _ = mailbox.send(Message::AgyExited { runtime_id, result });
+                    }
+                });
+                Ok(Followed {
+                    running: None,
+                    runtime_id,
+                    identity: None,
+                    link: AgentCommands::Agy(link),
+                    link_task,
+                    thread_id: None,
+                })
+            }
             LaunchedAgent::Pi(launched) => {
                 log_socket_cleanup(self.id, launched.process.socket_cleanup);
                 let identity = launched.process.identity;
@@ -943,10 +1043,10 @@ impl Session {
                             mailbox.send(Message::Link { runtime_id, event }).is_ok()
                         })
                     },
-                ))
-                .abort_handle();
+                ));
                 Ok(Followed {
-                    running,
+                    running: Some(running),
+                    runtime_id,
                     identity,
                     link: AgentCommands::Pi(link),
                     link_task,
@@ -989,9 +1089,10 @@ impl Session {
                     });
                 // The link owns the server, and with it the server's standing as this
                 // Session's pane (RFD0073): both end when the link is let go.
-                let link_task = tokio::spawn(following).abort_handle();
+                let link_task = tokio::spawn(following);
                 Ok(Followed {
-                    running,
+                    running: Some(running),
+                    runtime_id,
                     identity,
                     link: AgentCommands::Codex(link),
                     link_task,
@@ -1036,9 +1137,10 @@ impl Session {
                     });
                 // The link owns the server, and with it the server's standing as this
                 // Session's pane (RFD0073): both end when the link is let go.
-                let link_task = tokio::spawn(following).abort_handle();
+                let link_task = tokio::spawn(following);
                 Ok(Followed {
-                    running,
+                    running: Some(running),
+                    runtime_id,
                     identity,
                     link: AgentCommands::OpenCode(link),
                     link_task,
@@ -1084,10 +1186,10 @@ impl Session {
                             mailbox.send(Message::Link { runtime_id, event }).is_ok()
                         })
                     },
-                ))
-                .abort_handle();
+                ));
                 Ok(Followed {
-                    running,
+                    running: Some(running),
+                    runtime_id,
                     identity,
                     link: AgentCommands::ClaudeCode(link),
                     link_task,
@@ -1148,7 +1250,17 @@ impl Session {
         }
     }
 
-    pub(super) fn kill_pi(&mut self, runtime_id: RuntimeId) {
+    pub(super) async fn agy_exited(&mut self) {
+        crate::agents::tracker::reconcile_session(
+            &self.core,
+            self.id,
+            crate::agents::tracker::ReconcileReason::PiExited,
+        )
+        .await;
+        self.pi_exited().await;
+    }
+
+    pub(super) async fn kill_pi(&mut self, runtime_id: RuntimeId) {
         let Some(pi) = &self.pi else { return };
         let PiState::Running {
             runtime_id: current,
@@ -1158,6 +1270,18 @@ impl Session {
             return;
         };
         if current != runtime_id {
+            return;
+        }
+        if self.row.agent == AgentKind::Agy {
+            if let Some(Pi {
+                state: PiState::Running { link_task, .. },
+                ..
+            }) = self.pi.as_mut()
+            {
+                link_task.abort();
+                let _ = link_task.await;
+            }
+            self.agy_exited().await;
             return;
         }
         if let Some(running) = self.panes.get(&pi.shell_id) {
@@ -1676,7 +1800,7 @@ impl Session {
             return;
         }
         let queued = std::mem::take(&mut pi.queued);
-        let resume = queued.is_empty() && pi.recovery.claim();
+        let resume = self.row.agent != AgentKind::Agy && queued.is_empty() && pi.recovery.claim();
         if !queued.is_empty() {
             pi.recovery = Recovery::None;
         }
@@ -2012,6 +2136,7 @@ pub(super) fn stop_unwanted(message: Message) {
     let Launched { in_flight, agent } = launched;
     let grace = axo_agent::pi::STOP_GRACE;
     match agent {
+        LaunchedAgent::Agy(_) => {}
         LaunchedAgent::Pi(launched) => {
             let mut process = launched.process;
             tokio::spawn(async move {
