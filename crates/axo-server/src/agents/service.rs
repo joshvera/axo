@@ -631,6 +631,9 @@ pub(crate) async fn create(
             std::io::ErrorKind::NotFound => {
                 ManagedError::new(ErrorCode::UnknownAgent, format!("unknown sessionId: {raw_sid}"))
             }
+            _ if agent_kind == axo_agent::AgentKind::Agy => {
+                ManagedError::new(ErrorCode::AgentUnavailable, e.to_string())
+            }
             _ => ManagedError::new(ErrorCode::Internal, e.to_string()),
         })?
     } else {

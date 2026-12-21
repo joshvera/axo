@@ -37,7 +37,12 @@ impl Installed {
         register: impl FnOnce(u32) -> WhileRunning,
     ) -> io::Result<Session> {
         let cwd = launch.folder.canonicalize()?;
-        let log = Log::open(&launch.transcript, &launch.header, launch.instructions)?;
+        let log = Log::open(
+            &launch.transcript,
+            &launch.header,
+            launch.conversation.is_some(),
+            launch.instructions,
+        )?;
         let mut connection = Connection::spawn_with(self, &cwd, &launch.environment)?;
         let standing = register(connection.pid()?);
         let caps = connection.initialize(self.version).await?;
@@ -118,13 +123,14 @@ impl Log {
     fn open(
         transcript: &std::path::Path,
         header: &PiHeader,
+        resuming: bool,
         instructions: Box<dyn Fn() -> String + Send + Sync>,
     ) -> io::Result<Self> {
         let lock = WriterLock::acquire(transcript)?;
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
-            .create(true)
+            .create(!resuming)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(transcript)?;
@@ -135,16 +141,34 @@ impl Log {
             return Err(io::Error::other("agy requires a regular transcript file"));
         }
         if file.metadata()?.len() == 0 {
+            if resuming {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "empty agy transcript",
+                ));
+            }
             writeln!(file, "{}", header.line())?;
+            file.sync_data()?;
         } else {
             let mut reader = BufReader::new(&file);
             let mut line = String::new();
+            let mut first = true;
             while reader.read_line(&mut line)? > 0 {
                 if !line.ends_with('\n') {
                     return Err(io::Error::other("incomplete agy transcript record"));
                 }
                 let entry: Value = serde_json::from_str(&line)?;
                 line.clear();
+                if first
+                    && resuming
+                    && (entry["type"] != "session" || entry["id"] != header.session_id)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "wrong agy transcript header",
+                    ));
+                }
+                first = false;
                 if entry["customType"] == "axo.agy.selection" {
                     selected = Some(serde_json::from_value(entry["data"].clone())?);
                 }
