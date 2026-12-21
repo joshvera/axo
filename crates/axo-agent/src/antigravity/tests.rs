@@ -709,3 +709,65 @@ close()
     drop(commands);
     timeout(WAIT, task).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn conflicting_config_notifications_during_and_after_selection_invalidate_the_link() {
+    for during in [false, true] {
+        let script = format!(
+            r#"
+def options(level):
+    return [dict(id="model",currentValue="gemini-helium",options=[dict(value="gemini-helium")]),
+            dict(id="thought_level",currentValue=level,options=[dict(value="medium"),dict(value="high")])]
+def update(level,session="s"):
+    send(method="session/update",params=dict(sessionId=session,update=dict(sessionUpdate="config_option_update",configOptions=options(level))))
+send(id=new["id"],result=dict(sessionId="s",configOptions=options("high")))
+send(id=read()["id"],result=dict(configOptions=options("high")))
+req=read()
+update("high","foreign")
+update("medium")
+if {during}: update("high")
+send(id=req["id"],result=dict(configOptions=options("medium")))
+if not {during}:
+    p=prompt("go")
+    update("high")
+    chunk("incorrect effort")
+    msg=read()
+    if msg["method"]=="session/cancel":
+        send(id=p,result=dict(stopReason="cancelled"))
+        close()
+        open("cancelled","w").close()
+"#,
+            during = if during { "True" } else { "False" }
+        );
+        let (home, commands, mut events, task) = Fixture::start(&script).await;
+        let result = commands.set_model(Some(HELIUM), Some("medium"), WAIT).await;
+        if during {
+            assert!(result.is_err(), "accepted conflicting configuration");
+        } else {
+            assert_eq!(result.unwrap(), Accepted);
+            assert_eq!(
+                commands
+                    .send_message("go", None, None, &[], WAIT)
+                    .await
+                    .unwrap(),
+                Accepted
+            );
+        }
+        let mut failed = false;
+        while let Some(event) = timeout(WAIT, events.recv()).await.unwrap() {
+            match event {
+                AgentEvent::Event { name, .. } => assert_ne!(
+                    name, "message.update",
+                    "published text after configuration drift"
+                ),
+                AgentEvent::LinkFailed { .. } => failed = true,
+                _ => {}
+            }
+        }
+        timeout(WAIT, task).await.unwrap().unwrap();
+        assert!(failed);
+        if !during {
+            assert!(home.0.join("cancelled").exists());
+        }
+    }
+}

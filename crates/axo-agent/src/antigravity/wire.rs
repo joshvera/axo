@@ -159,17 +159,46 @@ impl Connection {
         Ok(true)
     }
 
-    async fn read_response(&mut self, id: u64) -> io::Result<Value> {
+    pub fn reconcile(&mut self, session: &str, frame: &Value) -> io::Result<()> {
+        if let Some(options) = configuration(frame, session) {
+            let changed = selection(options)? != selection(&self.options)?;
+            self.options = options.clone();
+            if changed {
+                return Err(io::Error::other(
+                    "agy model or effort changed outside selection",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_response(&mut self, id: u64, configuring: Option<&str>) -> io::Result<Value> {
+        let mut notified = None;
         loop {
             let frame = self.read().await?;
-            if !self.refuse(&frame).await? && frame.get("method").is_none() {
-                return response(frame, id);
+            if self.refuse(&frame).await? {
+                continue;
+            }
+            if let Some(options) = configuring.and_then(|session| configuration(&frame, session)) {
+                let (model, effort) = selection(options)?;
+                notified = Some((model.to_owned(), effort.to_owned()));
+            }
+            if frame.get("method").is_none() {
+                let result = response(frame, id)?;
+                if let Some((model, effort)) = notified
+                    && selection(&result["configOptions"])? != (model.as_str(), effort.as_str())
+                {
+                    return Err(io::Error::other(
+                        "conflicting agy configuration notification",
+                    ));
+                }
+                return Ok(result);
             }
         }
     }
 
     pub async fn finish_prompt(&mut self, id: u64) -> io::Result<()> {
-        let result = self.read_response(id).await?;
+        let result = self.read_response(id, None).await?;
         if !result["stopReason"].is_string() {
             return Err(invalid());
         }
@@ -180,7 +209,12 @@ impl Connection {
         timeout(START, async {
             self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
                 .await?;
-            self.read_response(id).await
+            let configuring = if method == "session/set_config_option" {
+                params["sessionId"].as_str()
+            } else {
+                None
+            };
+            self.read_response(id, configuring).await
         })
         .await?
     }
@@ -257,6 +291,7 @@ impl Connection {
                 )
                 .await?;
             self.options = result["configOptions"].clone();
+            selection(&self.options)?;
             if self
                 .option(key)
                 .is_none_or(|entry| entry["currentValue"] != value)
@@ -277,6 +312,34 @@ impl Connection {
             .await?;
         Ok(())
     }
+}
+
+fn configuration<'a>(frame: &'a Value, session: &str) -> Option<&'a Value> {
+    let params = &frame["params"];
+    let update = &params["update"];
+    (frame["method"] == "session/update"
+        && params["sessionId"] == session
+        && update["sessionUpdate"] == "config_option_update")
+        .then_some(&update["configOptions"])
+}
+
+fn selection(options: &Value) -> io::Result<(&str, &str)> {
+    let current = |key: &str| {
+        let mut matches = options
+            .as_array()
+            .ok_or_else(invalid)?
+            .iter()
+            .filter(|entry| entry["id"] == key);
+        let value = matches
+            .next()
+            .and_then(|entry| entry["currentValue"].as_str())
+            .ok_or_else(invalid)?;
+        if matches.next().is_some() || value.is_empty() {
+            return Err(invalid());
+        }
+        Ok(value)
+    };
+    Ok((current("model")?, current("thought_level")?))
 }
 
 // Own only the private group created by process_group(0). Descendants that

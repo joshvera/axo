@@ -296,6 +296,10 @@ async fn drive(
                 if connection.refuse(&frame).await? {
                     continue;
                 }
+                if let Err(error) = connection.reconcile(session, &frame) {
+                    failure = Some(error);
+                    break;
+                }
                 if !receive(frame, session, &mut active, publish)? {
                     break;
                 }
