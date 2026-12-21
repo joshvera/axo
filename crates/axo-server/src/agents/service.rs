@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axo_agent::AgentKind;
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::agents::history;
 use crate::agents::tracker::{ReconcileReason, reconcile_session};
 use crate::catalog::PiPhase;
-use crate::core::Core;
+use crate::core::{Core, lock};
 use crate::ops;
 use crate::session::prompts::{self, Origin, PromptError, QUEUED_PROMPT_WAIT};
 use crate::sessions;
@@ -455,6 +455,60 @@ async fn find_agent(core: &Arc<Core>, session_id: SessionId) -> Result<Agent, Ma
         .ok_or_else(|| ManagedError::new(ErrorCode::UnknownAgent, "No such agent."))
 }
 
+#[derive(Eq, Hash, PartialEq)]
+enum CreateLock {
+    Request(Principal, IdempotencyKey),
+    Attachment(SessionId),
+}
+
+/// Only overlapping requests share a lock. Never hold the map across an await.
+#[derive(Default)]
+pub(crate) struct CreateLocks {
+    locks: Mutex<HashMap<CreateLock, Weak<tokio::sync::Mutex<()>>>>,
+    configuring: Mutex<HashSet<SessionId>>,
+}
+
+impl CreateLocks {
+    pub(crate) fn configuring(&self, id: SessionId) -> bool {
+        lock(&self.configuring).contains(&id)
+    }
+
+    async fn acquire(&self, key: CreateLock) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = lock(&self.locks);
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            let slot = locks.entry(key).or_default();
+            let lock = slot.upgrade().unwrap_or_default();
+            *slot = Arc::downgrade(&lock);
+            lock
+        };
+        lock.lock_owned().await
+    }
+}
+
+/// The target lock excludes another create for this id. Install this gate
+/// before publishing compute and keep it through owner commit or cleanup.
+struct ConfigurationGate<'a> {
+    core: &'a Core,
+    id: SessionId,
+}
+
+impl<'a> ConfigurationGate<'a> {
+    fn begin(core: &'a Core, id: SessionId) -> Self {
+        lock(&core.creates.configuring).insert(id);
+        Self { core, id }
+    }
+}
+
+impl Drop for ConfigurationGate<'_> {
+    fn drop(&mut self) {
+        lock(&self.core.creates.configuring).remove(&self.id);
+        if let Some(handle) = self.core.registry.get(self.id) {
+            handle.post(|session| session.drain_bound_prompts());
+        }
+    }
+}
+
 async fn configure_created(
     core: &Core,
     record: &SessionRecord,
@@ -625,6 +679,12 @@ pub(crate) async fn create(
         fingerprint
     };
 
+    // Hold both reservations through owner persistence or failure cleanup.
+    // Always take the request first, then the target, including legacy calls.
+    let _request = core
+        .creates
+        .acquire(CreateLock::Request(principal.clone(), idem_key.clone()))
+        .await;
     // §7.1: Check existing (principal, idempotencyKey) before creating anything.
     let existing = {
         let principal = principal.clone();
@@ -674,13 +734,21 @@ pub(crate) async fn create(
         }
     }
 
-    let record = if let Some(raw_sid) = params.session_id.as_deref() {
+    let _attachment;
+    let _gate;
+    let (record, opened) = if let Some(raw_sid) = params.session_id.as_deref() {
         let target_sid = SessionId::parse(raw_sid).ok_or_else(|| {
             ManagedError::new(
                 ErrorCode::Unsupported,
                 format!("invalid sessionId: {raw_sid}"),
             )
         })?;
+        _attachment = core.creates.acquire(CreateLock::Attachment(target_sid)).await;
+        if configured {
+            crate::agents::protocols_service::check_session_access(core, principal, target_sid, true)
+                .await
+                .map_err(|_| ManagedError::new(ErrorCode::UnknownAgent, "No such agent."))?;
+        }
         // Verify visibility before attaching compute to an existing durable session log.
         let owner = core
             .store
@@ -697,11 +765,13 @@ pub(crate) async fn create(
                 "use agents_configure for an already managed agent",
             ));
         }
+        _gate = configured.then(|| ConfigurationGate::begin(core, target_sid));
         sessions::attach_compute(
             core,
             target_sid,
             agent_kind,
             session_name.as_ref().map(|n| n.as_str().to_owned()),
+            configured,
         )
         .await
         .map_err(|e| match e.kind() {
@@ -709,16 +779,20 @@ pub(crate) async fn create(
                 ErrorCode::UnknownAgent,
                 format!("unknown sessionId: {raw_sid}"),
             ),
-            _ if agent_kind == axo_agent::AgentKind::Agy => {
+            _ if configured || agent_kind == axo_agent::AgentKind::Agy => {
                 ManagedError::new(ErrorCode::AgentUnavailable, e.to_string())
             }
             _ => ManagedError::new(ErrorCode::Internal, e.to_string()),
         })?
     } else {
-        sessions::create_in(
+        let id = SessionId::new_v4()
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        _attachment = core.creates.acquire(CreateLock::Attachment(id)).await;
+        _gate = configured.then(|| ConfigurationGate::begin(core, id));
+        let record = sessions::create_in(
             core,
             folder,
-            sessions::Transcript::New,
+            sessions::Transcript::Managed(id),
             session_name,
             agent_kind,
         )
@@ -735,18 +809,27 @@ pub(crate) async fn create(
                 ErrorCode::Internal
             };
             ManagedError::new(code, e.to_string())
-        })?
+        })?;
+        (record, None)
+    };
+
+    let id = record.id;
+    let cleanup = async {
+        if let Some(attachment) = opened {
+            attachment.undo().await
+        } else if params.session_id.is_none() {
+            sessions::close(core, id).await
+        } else {
+            Ok(())
+        }
+        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))
     };
 
     let record = if configured {
         match configure_created(core, &record, agent_kind, model, params.thinking_level).await {
             Ok(updated) => updated,
             Err(error) => {
-                if params.session_id.is_none() {
-                    sessions::close(core, record.id)
-                        .await
-                        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
-                }
+                cleanup.await?;
                 return Err(ManagedError::new(
                     ErrorCode::AgentUnavailable,
                     error.to_string(),
@@ -777,10 +860,8 @@ pub(crate) async fn create(
             .await
     };
     if let Err(err) = owner_result {
-        if configured && params.session_id.is_none() {
-            sessions::close(core, record.id)
-                .await
-                .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        if configured {
+            cleanup.await?;
         }
         log::warn!(
             "event=managed_agents.record_owner_failed session_id={} reason={err}",
@@ -834,6 +915,11 @@ pub(crate) async fn prompt(
                 "requestId was already used with different text or delivery",
             )),
         };
+    }
+
+    // Avoid publishing a submission that prompt admission will refuse.
+    if core.creates.configuring(session_id) {
+        return Err(ManagedError::new(ErrorCode::Busy, "Agent is being configured."));
     }
 
     // Check per-harness delivery support BEFORE recording anything (§5.4 / Phase 6).

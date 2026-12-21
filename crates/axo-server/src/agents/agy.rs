@@ -432,7 +432,7 @@ async fn managed_agy_turns() {
     .unwrap();
     assert_eq!(archived["agent"]["harness"], "agy");
     assert!(
-        crate::sessions::attach_compute(&f.core, id, AgentKind::Pi, None)
+        crate::sessions::attach_compute(&f.core, id, AgentKind::Pi, None, false)
             .await
             .is_err()
     );

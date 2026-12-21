@@ -65,6 +65,7 @@ pub(crate) struct Core {
     pub(crate) pi_launch_permits: Arc<tokio::sync::Semaphore>,
     /// Archived Sessions being reopened: their transcripts are not deleted meanwhile (RFD0027).
     pub(crate) reopening: Mutex<HashSet<SessionId>>,
+    pub(crate) creates: crate::agents::service::CreateLocks,
     /// Each Session's folder as git saw it when its agent last settled (RFD0022).
     pub(crate) workspace_states: WorkspaceStates,
     /// The other Macs and their Sessions' panes here (RFD0024).
@@ -149,6 +150,7 @@ impl Core {
             pi_launches: Default::default(),
             pi_launch_permits: Arc::new(tokio::sync::Semaphore::new(4)),
             reopening: Mutex::default(),
+            creates: Default::default(),
             workspace_states: WorkspaceStates::default(),
             peers: Peers::default(),
             agent_servers: Arc::default(),

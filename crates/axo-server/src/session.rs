@@ -516,6 +516,17 @@ impl Session {
         {
             log::warn!("event=session.archive_failed session_id={id} reason={error}");
         }
+        self.finish_close(reason).await;
+    }
+
+    pub(crate) async fn undo_attachment(&mut self, rollback: axo_store::AttachmentRollback) -> io::Result<()> {
+        let restored = self.core.store.call(move |db| rollback.restore(db)).await;
+        self.finish_close("attachment_failed").await;
+        restored
+    }
+
+    async fn finish_close(&mut self, reason: &'static str) {
+        let id = self.id;
         let announced = !self.quiet;
         if self.row.agent == axo_agent::AgentKind::Agy
             && let Some(pi) = &mut self.pi
