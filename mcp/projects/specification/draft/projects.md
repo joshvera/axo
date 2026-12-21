@@ -54,7 +54,7 @@ A server **MAY** advertise its parameters in `initialize` under `capabilities.ex
 | `projects_list` | Yes | List projects (optionally filtering out archived projects) and return the directory `revision`. |
 | `projects_get` | Yes | Fetch one project by `projectId` or case-insensitive `name`. |
 | `projects_create` | No | Create a project with unique case-insensitive name, optional `icon`, `instructions`, `pinned`, and initial `sessions`. |
-| `projects_update` | No | Update `name`, `icon`, `instructions`, `pinned`, or `archived` on an existing project. |
+| `projects_update` | No | Update `name`, `icon`, `instructions`, `pinned`, `archived`, `coordinatorModel`, or `sessionModel`. Each model default specifies an agent, optional model (provider and id) and optional thinkingLevel. Null clears a default. Omitted defaults and existing sessions remain unchanged. |
 | `projects_move` | No | Atomically file one or more sessions into `projectId`, or unfile them when `projectId` is `null`. |
 | `projects_coordinate` | No | Optional. Elect a project's initial coordinator (`coordinate`) or hand off to an existing member (`promote`). |
 | `projects_usage` | Yes | Optional. Read deduplicated token, message, tool-call, and cost metrics for a project's members. |

@@ -487,3 +487,28 @@ test("agents_create({ projectId }) validates project before creation, strips pro
   assert.match(JSON.stringify(failed.data), /could not set the project model/);
   assert.equal(writes.length, 2);
 });
+
+test("project coordinator and session models round-trip independently through MCP", async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { headers } = await signInNative(h, crypto.randomUUID());
+  const created = await callTool(h, headers, "projects_create", { name: "Defaults" });
+  const projectId = PROJECT_TOOLS.projects_create.output.parse(created.data).project.id;
+  const coordinatorModel = { agent: "agy", model: { provider: "antigravity", id: "gemini-helium" }, thinkingLevel: "medium" };
+  const sessionModel = { agent: "codex", model: { provider: "codex", id: "gpt-6.3-astra" }, thinkingLevel: "medium" };
+  const updated = await callTool(h, headers, "projects_update", { projectId, coordinatorModel, sessionModel });
+  assert.equal(updated.isError, false, JSON.stringify(updated.data));
+  const read = async () => PROJECT_TOOLS.projects_get.output.parse((await callTool(h, headers, "projects_get", { projectId })).data).project;
+  const saved = await read();
+  assert.deepEqual(saved.coordinatorModel, coordinatorModel);
+  assert.deepEqual(saved.sessionModel, sessionModel);
+  assert.equal(saved.coordinator, undefined);
+  const invalid = await callTool(h, headers, "projects_update", { projectId, sessionModel: { agent: "agy", thinkingLevel: "medium" } });
+  assert.equal(invalid.isError, true);
+  assert.deepEqual(await read(), saved);
+  const cleared = await callTool(h, headers, "projects_update", { projectId, coordinatorModel: null });
+  assert.equal(cleared.isError, false);
+  const remaining = await read();
+  assert.equal(remaining.coordinatorModel, undefined);
+  assert.deepEqual(remaining.sessionModel, sessionModel);
+});

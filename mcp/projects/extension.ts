@@ -57,7 +57,7 @@ export const PROJECTS_TOOL_SPECS = {
   projects_update: {
     input: TOOLS.projects_update.input,
     output: TOOLS.projects_update.output,
-    description: "Update a project's name, icon, instructions, pinned state, or archived state.",
+    description: "Update project details or new coordinator and session model defaults. Pass null to clear a default.",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
   projects_move: {

@@ -5,6 +5,7 @@
  * generated JSON Schema 2020-12 bundle (`projects.schema.json`).
  */
 import { z } from "zod";
+import { projectModelSchema } from "../../../../packages/axo-api/src/projects.ts";
 
 export const EXTENSION_ID = "dev.leostera.mcp/projects" as const;
 export const PROTOCOL_ID = EXTENSION_ID;
@@ -112,6 +113,8 @@ export const ProjectSchema = z
     instructions: ProjectInstructionsSchema,
     pinned: z.boolean(),
     archived: z.boolean(),
+    coordinatorModel: projectModelSchema.optional(),
+    sessionModel: projectModelSchema.optional(),
     coordinator: ProjectSessionRefSchema.optional(),
     sessions: z.array(ProjectSessionRefSchema),
   })
@@ -274,6 +277,8 @@ export const ProjectsUpdateInputSchema = z
     instructions: ProjectInstructionsSchema.optional(),
     pinned: z.boolean().optional(),
     archived: z.boolean().optional(),
+    coordinatorModel: projectModelSchema.nullish(),
+    sessionModel: projectModelSchema.nullish(),
     revision: RevisionSchema.optional(),
   })
   .strict()
@@ -283,6 +288,8 @@ export const ProjectsUpdateInputSchema = z
       val.icon === undefined &&
       val.instructions === undefined &&
       val.pinned === undefined &&
+      val.coordinatorModel === undefined &&
+      val.sessionModel === undefined &&
       val.archived === undefined
     ) {
       ctx.addIssue({

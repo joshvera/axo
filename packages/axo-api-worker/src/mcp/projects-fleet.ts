@@ -6,7 +6,9 @@
  * enforces live session verification, host session ownership (`HostDO.hasProjectSessions`),
  * optimistic revision concurrency, and live `axo.client.projects.changed` fan-out to Web & iOS.
  */
+import { z } from "zod";
 import {
+  projectModelSchema,
   PROJECT_CONFLICT,
   PROJECT_SESSION_PENDING,
   PROJECT_USAGE_BATCH,
@@ -103,11 +105,15 @@ type WireProject = {
   instructions: string;
   pinned: boolean;
   archived: boolean;
+  coordinatorModel?: Project["coordinatorModel"];
+  sessionModel?: Project["sessionModel"];
   coordinator?: WireSessionRef;
   sessions: WireSessionRef[];
 };
 
 const MAX_AUTO_CONFLICT_RETRIES = 2;
+const modelDefault = z.toJSONSchema(projectModelSchema.nullable(), { target: "draft-7" });
+delete modelDefault.$schema;
 
 const sessionSelectorJsonSchema = {
   oneOf: [
@@ -210,7 +216,7 @@ export function fleetProjectToolDefinitions(): Array<Record<string, unknown>> {
     {
       name: "projects_update",
       description:
-        "Update a project's name, icon, instructions, pinned state, or archived state.",
+        "Update project details or new coordinator and session model defaults. Pass null to clear a default.",
       inputSchema: {
         type: "object",
         required: ["projectId"],
@@ -221,6 +227,8 @@ export function fleetProjectToolDefinitions(): Array<Record<string, unknown>> {
           instructions: { type: "string", maxLength: 32_768 },
           pinned: { type: "boolean" },
           archived: { type: "boolean" },
+          coordinatorModel: modelDefault,
+          sessionModel: modelDefault,
           revision: revisionProp,
         },
         additionalProperties: false,
@@ -351,6 +359,8 @@ function formatProject(ctx: FleetProjectsContext, project: Project): WireProject
     instructions: project.instructions,
     pinned: project.pinned,
     archived: project.archived,
+    ...(project.coordinatorModel && { coordinatorModel: project.coordinatorModel }),
+    ...(project.sessionModel && { sessionModel: project.sessionModel }),
     ...(project.coordinator ? { coordinator: formatRef(ctx, project.coordinator) } : {}),
     sessions: project.sessions.map((ref) => formatRef(ctx, ref)),
   };
@@ -649,7 +659,7 @@ const PROJECT_TOOL_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<string>>> =
   projects_list: new Set(["includeArchived"]),
   projects_get: new Set(["projectId", "name"]),
   projects_create: new Set(["name", "icon", "instructions", "pinned", "sessions", "revision"]),
-  projects_update: new Set(["projectId", "name", "icon", "instructions", "pinned", "archived", "revision"]),
+  projects_update: new Set(["projectId", "name", "icon", "instructions", "pinned", "archived", "coordinatorModel", "sessionModel", "revision"]),
   projects_move: new Set(["projectId", "sessions", "revision"]),
   projects_coordinate: new Set(["projectId", "session", "mode", "revision"]),
   projects_usage: new Set(["projectId", "sessions"]),
@@ -898,6 +908,8 @@ export async function handleFleetProjectToolCall(
       if (rawArgs.instructions !== undefined) patch.instructions = rawArgs.instructions;
       if (rawArgs.pinned !== undefined) patch.pinned = rawArgs.pinned;
       if (rawArgs.archived !== undefined) patch.archived = rawArgs.archived;
+      if (rawArgs.coordinatorModel !== undefined) patch.coordinatorModel = rawArgs.coordinatorModel;
+      if (rawArgs.sessionModel !== undefined) patch.sessionModel = rawArgs.sessionModel;
       if (Object.keys(patch).length === 0) {
         return errResult("invalid_argument", "projects_update requires at least one field to update.", "never");
       }

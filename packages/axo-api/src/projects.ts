@@ -34,11 +34,15 @@ const projectRefSchema = z.object({ hostId: uuid, sessionId: sessionIdSchema }).
 const selection = z.array(projectRefSchema).max(4096).refine(refs =>
   new Set(refs.map(ref => ref.hostId + "/" + ref.sessionId)).size === refs.length);
 // Store identities only. Each machine advertises its own model names and supported levels.
-const projectModelSchema = z.object({
+export const projectModelSchema = z.object({
   agent: agentKindSchema,
   model: piModelRefSchema.pick({ provider: true, id: true }).optional(),
   thinkingLevel: thinkingLevelSchema.optional(),
-}).strict().refine(choice => choice.model ? supportsDraftModel(choice.agent) : !choice.thinkingLevel);
+}).strict().refine(choice => {
+  if (!choice.model) return !choice.thinkingLevel;
+  if (choice.agent === "agy") return choice.model.provider === "antigravity";
+  return supportsDraftModel(choice.agent);
+});
 export type ProjectModel = z.infer<typeof projectModelSchema>;
 
 const metadata = {

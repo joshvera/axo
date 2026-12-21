@@ -2602,7 +2602,10 @@ export class ChatWorkbench {
           && this.selection === selection && `${this.agentHostKey}/${selection.sessionId}` === initialKey;
         if (!current()) return { kind: "failed" };
         const model = models.find(model => model.provider === choice.model.provider && model.id === choice.model.id);
-        if (!model || (choice.thinkingLevel && !model.thinkingLevels.includes(choice.thinkingLevel)))
+        // ACP exposes levels only for the active AGY model. The host validates
+        // the requested effort after selecting the model, before the first prompt.
+        const deferredLevels = this.selectedSession?.agent === "agy" && model?.thinkingLevels.length === 0;
+        if (!model || (choice.thinkingLevel && !deferredLevels && !model.thinkingLevels.includes(choice.thinkingLevel)))
           return this.report("The chosen model or thinking level is unavailable. Your message was not sent.");
         await connection.command("axo.remote.session.model.set", {
           target, sessionId: selection.sessionId, model: { provider: model.provider, id: model.id },

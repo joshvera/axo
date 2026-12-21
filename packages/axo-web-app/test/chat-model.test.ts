@@ -4592,3 +4592,26 @@ test("superseded thinking blocks finish immediately without blocking 20 thinking
   feed.dispose();
 });
 
+
+test("AGY coordinator applies Helium effort before prompting when only the active model reports levels", async t => {
+  const account = new FakeAccount();
+  const project = projectFixture();
+  const model = { provider: "antigravity", id: "gemini-helium" };
+  project.coordinatorModel = { agent: "agy", model, thinkingLevel: "medium" };
+  const coordinator = { hostId, sessionId: sid(7) };
+  account.projects = async request => request.op === "list"
+    ? { revision: 1, projects: [project] }
+    : { revision: 2, projects: [{ ...project, coordinator, sessions: [...project.sessions, coordinator] }] };
+  account.answers.set("axo.remote.agents.list", { agents: ["agy"] });
+  account.answers.set("axo.remote.session.models", { models: [
+    { ...model, name: "Helium", thinkingLevels: [] },
+  ] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id, true);
+  workbench.setDraft("Coordinate");
+  assert.equal((await workbench.send()).kind, "sent", workbench.failure ?? undefined);
+  const set = account.commands.findIndex(call => call.method === "axo.remote.session.model.set");
+  assert.ok(set >= 0 && set < account.commands.findIndex(call => call.method === "axo.remote.session.prompt"));
+  assert.deepEqual(account.commands[set]?.params, { target: { hostId, hostGeneration }, sessionId: sid(7), model, thinkingLevel: "medium" });
+});
