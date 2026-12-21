@@ -939,3 +939,47 @@ elif msg["method"]=="session/close":send(id=msg["id"],result=dict())
         assert!(evidence);
     }
 }
+
+#[tokio::test]
+async fn pending_config_change_precedes_a_queued_prompt() {
+    for partial in [false, true] {
+        let script = format!(
+            r#"
+def options(level):
+    return [dict(id="model",currentValue="gemini-helium",options=[dict(value="gemini-helium")]),
+            dict(id="thought_level",currentValue=level,options=[dict(value="medium")])]
+send(id=new["id"],result=dict(sessionId="s",configOptions=options("high")))
+send(id=read()["id"],result=dict(configOptions=options("high")))
+# Buffer a burst and drift in the same write as the success response.
+reply=dict(id=read()["id"],result=dict(configOptions=options("medium")))
+def frame(**fields):
+    return json.dumps(dict(jsonrpc="2.0",**fields))+"\n"
+drift=frame(method="session/update",params=dict(sessionId="s",update=dict(sessionUpdate="config_option_update",configOptions=options("high"))))
+if {partial}: drift=drift[:-1]
+os.write(1,(frame(**reply)+frame(method="progress")*32+drift).encode())
+for line in sys.stdin:
+    req=json.loads(line)
+    if req["method"]=="session/prompt":
+        open("sent","w").close()
+        send(id=req["id"],result=dict(stopReason="end_turn"))
+    elif req["method"]=="session/close":
+        send(id=req["id"],result=dict())
+"#,
+            partial = if partial { "True" } else { "False" }
+        );
+        let (home, commands, _events, task) = Fixture::start(&script).await;
+        let (selection, prompt) = tokio::join!(
+            biased;
+            commands.set_model(Some(HELIUM), Some("medium"), WAIT),
+            commands.send_message("not allowed", None, None, &[], WAIT)
+        );
+        assert_eq!(selection.unwrap(), Accepted);
+        drop(commands);
+        timeout(WAIT, task).await.unwrap().unwrap();
+        assert!(
+            !home.0.join("sent").exists(),
+            "prompt outran buffered drift, partial={partial}"
+        );
+        assert_ne!(prompt.ok(), Some(Accepted));
+    }
+}

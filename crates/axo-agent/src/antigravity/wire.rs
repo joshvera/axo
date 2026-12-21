@@ -1,4 +1,5 @@
 use crate::antigravity::{AgentVersion, Installed};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::io;
 use std::path::Path;
@@ -144,6 +145,28 @@ impl Connection {
             return Err(io::Error::other("agy exited unsuccessfully"));
         }
         Ok(())
+    }
+
+    /// A command can win select! while the reader already has a configuration
+    /// change. Drain ready frames only when idle, without starving active stop
+    /// requests. An incomplete frame or sustained backlog is unsafe to skip.
+    pub async fn before_prompt(&mut self, session: &str) -> io::Result<()> {
+        for _ in 0..64 {
+            let Some(frame) = self.read().now_or_never() else {
+                if self.partial.is_empty() && self.reader.buffer().is_empty() {
+                    return Ok(());
+                }
+                return Err(io::Error::other("incomplete ACP frame before prompt"));
+            };
+            let frame = frame?;
+            if !self.refuse(&frame).await? {
+                if frame.get("method").is_none() {
+                    return Err(invalid());
+                }
+                self.reconcile(session, &frame)?;
+            }
+        }
+        Err(io::Error::other("ACP input backlog before prompt"))
     }
 
     pub async fn prompt(&mut self, id: u64, session: &str, text: &str) -> io::Result<()> {

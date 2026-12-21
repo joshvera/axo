@@ -233,6 +233,10 @@ async fn drive(
                         } else if active.is_some() {
                             Rejected(Busy)
                         } else {
+                            connection.before_prompt(session).await?;
+                            if request.reply.is_closed() {
+                                continue;
+                            }
                             id += 1;
                             connection
                                 .prompt(id, session, &text)
