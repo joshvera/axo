@@ -10,7 +10,7 @@ const row = { id: "u1", role: "user", text: "", timestamp: null, tool: null, ima
 const snapshot = { version: 1, title: "Video demo", publishedAt: "2026-12-06T00:00:00.000Z", redaction: "none", messages: [{ ...row, videos: [video] }] };
 const resource = {
   type: "resource", name: video.name, mediaType: video.mimeType,
-  uri: `https://axo.leostera.dev/api/public-sessions/${id}/videos/${"b".repeat(64)}`,
+  uri: `https://axo.joshvera.dev/api/public-sessions/${id}/videos/${"b".repeat(64)}`,
 };
 
 for (const mimeType of ["video/mp4", "video/webm", "video/quicktime"]) {

@@ -62,7 +62,7 @@ test("the transcript keeps the conversation's order, calls and results", () => {
 });
 
 const image = { asset: `sha256:${"a".repeat(64)}`, name: "diagram.png", mimeType: "image/png", size: 123 };
-const imageUri = `https://axo.leostera.dev/api/public-sessions/${shareId}/images/${"a".repeat(64)}`;
+const imageUri = `https://axo.joshvera.dev/api/public-sessions/${shareId}/images/${"a".repeat(64)}`;
 
 test("recorded reasoning and user, assistant and tool images survive the download", () => {
   const withMedia = sharedSnapshotSchema.parse({
