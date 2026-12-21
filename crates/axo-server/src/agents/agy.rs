@@ -1,4 +1,6 @@
-//! Only the external ACP executable is simulated.
+//! Scripted ACP tests and a separately gated native verification.
+mod verify;
+
 use crate::agents::service::{self, CreateParams, PromptParams, SubmissionParams};
 use crate::test_support::Fixture;
 use axo_managed_agents::{Principal, Submission, SubmissionState};
@@ -72,6 +74,21 @@ for line in sys.stdin:
         assert "http://127.0.0.1:9/mcp" in text
         name=text.splitlines()[-1]
         log(name)
+        if name.startswith("Use only axo/projects_get for project "):
+            project=name.split()[5].rstrip(".")
+            assert "Current Axo role: None" in text
+            raw=dict(ServerName="axo",ToolName="projects_get",Arguments=dict(projectId=project))
+            choices=[dict(kind="reject_once",optionId="no"),dict(kind="allow_once",optionId="yes")]
+            send(id=41,method="session/request_permission",params=dict(sessionId="native",toolCall=dict(rawInput=raw),options=choices))
+            response=json.loads(input())
+            assert response["id"]==41 and response["result"]["outcome"]["outcome"]=="selected"
+            option=response["result"]["outcome"]["optionId"]
+            assert option in ["yes","no"]
+            log(option)
+            answer=project+" Axo 17" if option=="yes" else "DENIED"
+            send(method="session/update",params=dict(sessionId="native",update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text=answer))))
+            reply(stopReason="end_turn")
+            continue
         if name=="first":
             assert "role: None" in text
             with open("gate","rb") as gate:gate.read(1)
@@ -170,7 +187,17 @@ async fn create(
     f: &Fixture,
     target: Option<SessionId>,
 ) -> Result<serde_json::Value, axo_managed_agents::ManagedError> {
-    service::create(&f.core, &Principal::Person, create_params(f, target)).await
+    create_in(f, target, &f.directory).await
+}
+
+async fn create_in(
+    f: &Fixture,
+    target: Option<SessionId>,
+    folder: &std::path::Path,
+) -> Result<serde_json::Value, axo_managed_agents::ManagedError> {
+    let mut params = create_params(f, target);
+    params.workspace = Some(folder.display().to_string());
+    service::create(&f.core, &Principal::Person, params).await
 }
 
 fn create_params(f: &Fixture, target: Option<SessionId>) -> CreateParams {

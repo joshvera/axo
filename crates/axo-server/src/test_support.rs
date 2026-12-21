@@ -79,6 +79,7 @@ pub(crate) enum Pi {
 pub(crate) struct Fixture {
     pub(crate) directory: PathBuf,
     pub(crate) core: Arc<Core>,
+    endpoint: axo_relay::RelayEndpoint,
     /// Stops the attach socket, once `listen` started it.
     attachments: Option<axo_ipc::Stop>,
 }
@@ -91,8 +92,20 @@ impl Fixture {
     }
 
     pub(crate) async fn with(pi: Pi) -> Self {
+        Self::with_endpoint(
+            pi,
+            axo_relay::RelayEndpoint::parse("http://127.0.0.1:9").unwrap(),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_endpoint(pi: Pi, endpoint: axo_relay::RelayEndpoint) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
         let directory = test_directory("axo-server");
-        fs::create_dir_all(&directory).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
         let directory = directory.canonicalize().unwrap();
         let shell = executable(
             &directory.join("silent-shell"),
@@ -127,10 +140,11 @@ impl Fixture {
             )
             .unwrap();
         drop(database);
-        let core = open(&directory).await;
+        let core = open(&directory, &endpoint).await;
         Self {
             directory,
             core,
+            endpoint,
             attachments: None,
         }
     }
@@ -141,7 +155,7 @@ impl Fixture {
             stop.stop();
         }
         crate::sessions::stop(&self.core).await;
-        self.core = open(&self.directory).await;
+        self.core = open(&self.directory, &self.endpoint).await;
     }
 
     /// How long the fake Pi's turns last from its next start.
@@ -259,12 +273,13 @@ pub(crate) fn init_test_env() {
     });
 }
 
-async fn open(directory: &Path) -> Arc<Core> {
+async fn open(directory: &Path, endpoint: &axo_relay::RelayEndpoint) -> Arc<Core> {
     init_test_env();
-    let (core, previous) = crate::open_core(
+    let (core, previous) = crate::open_core_at(
         directory,
         &directory.join("sessions"),
         &directory.join("axod.sock"),
+        endpoint,
     )
     .unwrap();
     crate::sessions::restore(&core, previous).await.unwrap();
