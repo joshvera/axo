@@ -1,0 +1,186 @@
+use crate::antigravity::{AgentVersion, Installed};
+use serde_json::{Value, json};
+use std::io;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::time::timeout;
+
+pub const LIMIT: usize = 4 * 1024 * 1024;
+const START: Duration = Duration::from_secs(20);
+
+pub fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid agy ACP response")
+}
+
+pub fn response(mut frame: Value, id: u64) -> io::Result<Value> {
+    if frame["id"] != id {
+        return Err(invalid());
+    }
+    if let Some(error) = frame.get("error") {
+        // Never forward provider diagnostics, which can contain prompt or account data.
+        return Err(io::Error::other(format!(
+            "agy ACP request {id} failed (code {:?})",
+            error["code"].as_i64()
+        )));
+    }
+    if !frame["result"].is_object() {
+        return Err(invalid());
+    }
+    Ok(frame["result"].take())
+}
+
+pub struct Connection {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+    partial: Vec<u8>,
+}
+
+impl Connection {
+    pub fn spawn(installed: &Installed, cwd: &Path) -> io::Result<Self> {
+        let mut child = Command::new(installed.executable())
+            .args([
+                "acp",
+                "--stdio",
+                "--sandbox",
+                "--disable-telemetry",
+                "--include-default-customizations=false",
+            ])
+            .current_dir(cwd)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let reader = BufReader::new(child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?);
+        Ok(Self {
+            child,
+            reader,
+            partial: vec![],
+        })
+    }
+
+    pub async fn close(mut self) -> io::Result<()> {
+        drop(self.child.stdin.take());
+        match timeout(Duration::from_secs(2), self.child.wait()).await {
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(_) => Err(io::Error::other("agy exited unsuccessfully")),
+            Err(_) => {
+                self.child.kill().await?;
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "agy did not exit on EOF",
+                ))
+            }
+        }
+    }
+
+    pub async fn prompt(&mut self, id: u64, session: &str, text: &str) -> io::Result<()> {
+        self.send(json!({
+            "jsonrpc":"2.0", "id":id, "method":"session/prompt",
+            "params":{"sessionId":session,"prompt":[{"type":"text","text":text}]}
+        }))
+        .await
+    }
+
+    pub async fn cancel(&mut self, session: &str) -> io::Result<()> {
+        self.send(json!({
+            "jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}
+        }))
+        .await
+    }
+
+    async fn send(&mut self, frame: Value) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(&frame)?;
+        if bytes.len() >= LIMIT {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        bytes.push(b'\n');
+        let input = self.child.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        timeout(Duration::from_secs(5), input.write_all(&bytes)).await?
+    }
+
+    // read_until preserves partial bytes when a command wins select!.
+    pub async fn read(&mut self) -> io::Result<Value> {
+        let left = LIMIT - self.partial.len();
+        let count = (&mut self.reader)
+            .take(left as u64)
+            .read_until(b'\n', &mut self.partial)
+            .await?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if self.partial.last() != Some(&b'\n') {
+            return Err(invalid());
+        }
+        let frame: Value = serde_json::from_slice(&self.partial).map_err(|_| invalid())?;
+        self.partial.clear();
+        if frame["jsonrpc"] != "2.0" {
+            return Err(invalid());
+        }
+        Ok(frame)
+    }
+
+    pub async fn refuse(&mut self, frame: &Value) -> io::Result<bool> {
+        let (Some(method), Some(id)) = (frame.get("method"), frame.get("id")) else {
+            return Ok(false);
+        };
+        let reply = if method == "session/request_permission" {
+            json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+        } else {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+        };
+        self.send(reply).await?;
+        Ok(true)
+    }
+
+    async fn request(&mut self, id: u64, method: &str, params: Value) -> io::Result<Value> {
+        timeout(START, async {
+            self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+                .await?;
+            loop {
+                let frame = self.read().await?;
+                if !self.refuse(&frame).await? && frame.get("method").is_none() {
+                    return response(frame, id);
+                }
+            }
+        })
+        .await?
+    }
+
+    pub async fn initialize(&mut self, version: AgentVersion) -> io::Result<Value> {
+        let mut result = self
+            .request(
+                1,
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{}}),
+            )
+            .await?;
+        if result["protocolVersion"] != 1
+            || result["agentInfo"]["name"] != "Antigravity ACP Server"
+            || result["agentInfo"]["version"] != version.to_string()
+            || !result["agentCapabilities"].is_object()
+        {
+            return Err(invalid());
+        }
+        Ok(result["agentCapabilities"].take())
+    }
+
+    pub async fn new_session(&mut self, cwd: &Path) -> io::Result<String> {
+        let result = self
+            .request(
+                2,
+                "session/new",
+                json!({"cwd":cwd.to_str().ok_or(io::ErrorKind::InvalidInput)?,"mcpServers":[]}),
+            )
+            .await?;
+        result["sessionId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(invalid)
+    }
+}

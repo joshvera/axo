@@ -1,0 +1,277 @@
+use super::*;
+use CommandResult::{Accepted, Rejected};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+#[ignore = "manual, runs installed agy --version and ACP initialize only"]
+async fn installed_initialize_only() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let installed = discover(&home).await.unwrap();
+    let capabilities = installed.probe().await.unwrap();
+    eprintln!(
+        "{} {} {}",
+        installed.executable().display(),
+        installed.version,
+        capabilities
+    );
+    assert!(capabilities.is_object());
+}
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap()
+    }
+}
+impl Fixture {
+    async fn start(
+        script: &str,
+    ) -> (
+        Self,
+        LinkCommands,
+        mpsc::UnboundedReceiver<AgentEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let home = Self(crate::test_directory());
+        let bin = home.0.join(".local/bin/agy");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin,format!(r#"#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[1:] == ["--version"]:
+    print("1.6.1")
+    sys.exit()
+assert sys.argv[1:] == ["acp","--stdio","--sandbox","--disable-telemetry","--include-default-customizations=false"]
+def read():
+    frame = json.loads(input())
+    assert frame.pop("jsonrpc") == "2.0"
+    return frame
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+def prompt(text):
+    frame = read()
+    assert frame["method"] == "session/prompt"
+    assert frame["params"] == dict(sessionId="s",prompt=[dict(type="text",text=text)])
+    return frame["id"]
+def chunk(text, session="s"):
+    send(method="session/update",params=dict(sessionId=session,update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text=text))))
+init = read()
+assert init["method"] == "initialize" and init["params"] == dict(protocolVersion=1,clientCapabilities=dict())
+send(id=init["id"],result=dict(protocolVersion=1,agentInfo=dict(name="Antigravity ACP Server",version="1.6.1"),agentCapabilities=dict(loadSession=True)))
+new = read()
+assert new["method"] == "session/new" and new["params"] == dict(cwd=os.getcwd(),mcpServers=[])
+{script}
+"#)).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let installed = find(&SearchPlaces {
+            home: home.0.clone(),
+            path: vec![],
+            explicit: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(installed.executable(), bin);
+        let (commands, requests) = command_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cwd = home.0.clone();
+        let task = tokio::spawn(async move {
+            installed
+                .run(&cwd, requests, |event| tx.send(event).is_ok())
+                .await
+        });
+        (home, commands, rx, task)
+    }
+}
+#[tokio::test]
+async fn denies_requests_streams_text_and_waits_for_cancel_before_reuse() {
+    let (_home, commands, mut events, task) = Fixture::start(
+        r#"
+send(id="ask",method="session/request_permission",params=dict(options=[dict(kind="allow_always")]))
+assert read() == dict(id="ask",result=dict(outcome=dict(outcome="cancelled")))
+send(id=new["id"],result=dict(sessionId="s"))
+first = prompt("hi")
+send(id=first,method="terminal/create",params=dict())
+reply = read()
+assert reply["id"] == first and reply["error"]["code"] == -32601
+chunk("foreign","other")
+chunk("a")
+chunk("β")
+assert read() == dict(method="session/cancel",params=dict(sessionId="s"))
+send(id=first,result=dict(stopReason="cancelled"))
+second = prompt("next")
+assert second != first
+send(id=second,result=dict(stopReason="end_turn"))
+assert sys.stdin.read() == ""
+"#,
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, events.recv()).await.unwrap(),
+        Some(AgentEvent::Bound {
+            agent_session_id: "s".into()
+        })
+    );
+    assert_eq!(
+        commands.cancel_turn(WAIT).await.unwrap(),
+        Rejected(RejectReason::Idle)
+    );
+    assert_eq!(
+        commands
+            .send_message("hi", None, None, &[], WAIT)
+            .await
+            .unwrap(),
+        Accepted
+    );
+    let mut sequence = 0;
+    for expected in [
+        "agent.start",
+        "message.start",
+        "message.end",
+        "message.start",
+        "message.update",
+        "message.update",
+        "message.end",
+        "agent.settled",
+        "agent.start",
+        "message.start",
+        "message.end",
+        "agent.settled",
+    ] {
+        let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+        let AgentEvent::Event {
+            name,
+            data,
+            sequence: n,
+            agent_session_id,
+            ..
+        } = event
+        else {
+            panic!("{event:?}")
+        };
+        sequence += 1;
+        assert_eq!(n, sequence);
+        assert_eq!(name, expected);
+        assert_eq!(agent_session_id, "s");
+        match sequence {
+            5 => assert_eq!(data["message"]["content"][0]["text"], "a"),
+            6 => {
+                assert_eq!(data["message"]["content"][0]["text"], "aβ");
+                assert_eq!(
+                    commands
+                        .send_message("busy", None, None, &[], WAIT)
+                        .await
+                        .unwrap(),
+                    Rejected(RejectReason::Busy)
+                );
+                assert_eq!(
+                    commands
+                        .send_message("later", Some(QueuedDelivery::FollowUp), None, &[], WAIT)
+                        .await
+                        .unwrap(),
+                    Rejected(RejectReason::Invalid)
+                );
+                assert_eq!(commands.cancel_turn(WAIT).await.unwrap(), Accepted);
+            }
+            8 => {
+                assert_eq!(data["stopReason"], "cancelled");
+                assert_eq!(
+                    commands
+                        .send_message("next", None, None, &[], WAIT)
+                        .await
+                        .unwrap(),
+                    Accepted
+                );
+            }
+            12 => assert_eq!(data["stopReason"], "end_turn"),
+            _ => {}
+        }
+    }
+    assert_eq!(commands.shutdown(WAIT).await.unwrap(), Accepted);
+    timeout(WAIT, task).await.unwrap().unwrap();
+    assert!(events.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn rejects_auth_failure_bad_id_and_eof_without_binding_or_leaking_diagnostics() {
+    for script in [
+        r#"send(id=new["id"],error=dict(code=-32000,message="private"))"#,
+        r#"send(id=77,result=dict(sessionId="s"))"#,
+        "sys.exit()",
+    ] {
+        let (_home, _commands, mut events, task) = Fixture::start(script).await;
+        timeout(WAIT, task).await.unwrap().unwrap();
+        let Some(AgentEvent::LinkFailed { reason }) = events.recv().await else {
+            panic!("expected failure")
+        };
+        assert!(!reason.contains("private"));
+        assert!(events.recv().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn lost_prompt_response_fails_the_link_without_settling_or_retrying() {
+    let (_home, commands, mut events, task) = Fixture::start(
+        r#"
+send(id=new["id"],result=dict(sessionId="s"))
+prompt("one")
+chunk("partial")
+"#,
+    )
+    .await;
+    assert!(matches!(
+        timeout(WAIT, events.recv()).await.unwrap(),
+        Some(AgentEvent::Bound { .. })
+    ));
+    assert_eq!(
+        commands
+            .send_message("one", None, None, &[], WAIT)
+            .await
+            .unwrap(),
+        Accepted
+    );
+    timeout(WAIT, task).await.unwrap().unwrap();
+    let mut names = vec![];
+    while let Some(event) = events.recv().await {
+        match event {
+            AgentEvent::Event { name, .. } => names.push(name),
+            AgentEvent::LinkFailed { .. } => names.push("failed".into()),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(
+        names,
+        [
+            "agent.start",
+            "message.start",
+            "message.end",
+            "message.start",
+            "message.update",
+            "failed"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn incompatible_override_cannot_fall_back_to_installed_agent() {
+    let home = Fixture(crate::test_directory());
+    let bin = home.0.join("agy");
+    let places = SearchPlaces {
+        home: home.0.clone(),
+        path: vec![],
+        explicit: Some(bin.clone()),
+    };
+    assert_eq!(
+        find(&places).await.unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    fs::write(&bin, "#!/bin/sh\necho 1.6.0\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        find(&places).await.unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+}
