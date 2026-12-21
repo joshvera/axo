@@ -90,3 +90,37 @@ async fn competing_attachment_keys_cannot_both_configure_one_session() {
     assert_eq!(a.err().or(b.err()).unwrap().code, ErrorCode::Unsupported);
     assert_eq!(f.pi_log().matches("MODEL:").count(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_attach_releases_only_new_compute_and_preserves_the_log() {
+    let f = Fixture::with(Pi::Fake { turn_ms: 0 }).await;
+    let log = log_session(&f, &Principal::Person).await;
+    let live = f.new_session().await.id;
+    f.wait_for_pi(live).await;
+    for id in [live, log] {
+        let mut req = request(&f, Some(id));
+        req.model = Some("fake/unknown".into());
+        let error = service::create(&f.core, &Principal::Person, req)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AgentUnavailable);
+        assert_eq!(
+            f.core.registry.contains(id),
+            id == live,
+            "wrong compute lifetime"
+        );
+    }
+    let summary = f
+        .core
+        .store
+        .read(move |db| axo_store::read_session_summary(db, log))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!summary.archived);
+    assert!(summary.pi_session_file.unwrap().is_file());
+    let retry = service::create(&f.core, &Principal::Person, request(&f, Some(log)))
+        .await
+        .unwrap();
+    assert_eq!(retry["agent"]["id"], log.to_string());
+}

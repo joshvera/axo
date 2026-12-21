@@ -457,6 +457,35 @@ pub fn ensure_session_transcript_path(
     Ok(())
 }
 
+/// Durable session state before opening compute. Keep the transcript and any
+/// native conversation binding, but make the panes dormant again on failure.
+pub struct AttachmentRollback {
+    id: SessionId,
+    state: String,
+    archived_at: Option<i64>,
+    reason: Option<String>,
+    name: String,
+    manual_name: Option<String>,
+}
+
+impl AttachmentRollback {
+    pub fn restore(self, database: &mut Connection) -> io::Result<()> {
+        let tx = database.transaction().map_err(io::Error::other)?;
+        let id = self.id.to_string();
+        tx.execute(
+            "UPDATE shells SET state = 'archived', archived_at = ?, termination_reason = 'explicit_close'
+             WHERE session_id = ? AND state = 'open'",
+            params![unix_timestamp(), id],
+        ).map_err(io::Error::other)?;
+        tx.execute(
+            "UPDATE sessions SET state = ?, archived_at = ?, termination_reason = ?,
+             name = ?, manual_name = ? WHERE id = ?",
+            params![self.state, self.archived_at, self.reason, self.name, self.manual_name, id],
+        ).map_err(io::Error::other)?;
+        tx.commit().map_err(io::Error::other)
+    }
+}
+
 /// Attaches live compute panes (agent + terminal + default side-by-side layout) to an existing
 /// log-only or archived session in one transaction, returning the ready `StoredSession`.
 pub fn attach_compute_to_session(
@@ -467,18 +496,27 @@ pub fn attach_compute_to_session(
     pane_id: &str,
     split_id: &str,
     pi_bridge_socket: Option<&BridgeSocketPath>,
-) -> io::Result<StoredSession> {
+) -> io::Result<(StoredSession, AttachmentRollback)> {
     let sid = session_id.to_string();
     let tx = database.transaction().map_err(io::Error::other)?;
-    let (initial_pwd, previous, bound) = tx
+    let (initial_pwd, previous, bound, rollback) = tx
         .query_row(
-            "SELECT initial_pwd, agent, agent_conversation IS NOT NULL FROM sessions WHERE id = ?",
+            "SELECT initial_pwd, agent, agent_conversation IS NOT NULL,
+             state, archived_at, termination_reason, name, manual_name FROM sessions WHERE id = ?",
             params![&sid],
             |row| {
                 Ok((
                     PathBuf::from(row.get::<_, String>(0)?),
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
+                    AttachmentRollback {
+                        id: session_id,
+                        state: row.get(3)?,
+                        archived_at: row.get(4)?,
+                        reason: row.get(5)?,
+                        name: row.get(6)?,
+                        manual_name: row.get(7)?,
+                    },
                 ))
             },
         )
@@ -550,8 +588,7 @@ pub fn attach_compute_to_session(
             write_session_layout(&tx, session_id, &layout)?;
         }
     }
-    tx.commit().map_err(io::Error::other)?;
-    read_open_sessions(database)?
+    let stored = read_open_sessions(&tx)?
         .into_iter()
         .find(|record| record.id == session_id)
         .ok_or_else(|| {
@@ -559,5 +596,7 @@ pub fn attach_compute_to_session(
                 io::ErrorKind::NotFound,
                 "attached Session record is missing",
             )
-        })
+        })?;
+    tx.commit().map_err(io::Error::other)?;
+    Ok((stored, rollback))
 }

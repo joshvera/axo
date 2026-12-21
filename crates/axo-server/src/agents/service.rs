@@ -705,7 +705,7 @@ pub(crate) async fn create(
     }
 
     let _attachment;
-    let record = if let Some(raw_sid) = params.session_id.as_deref() {
+    let (record, opened) = if let Some(raw_sid) = params.session_id.as_deref() {
         let target_sid = SessionId::parse(raw_sid).ok_or_else(|| {
             ManagedError::new(
                 ErrorCode::Unsupported,
@@ -739,6 +739,7 @@ pub(crate) async fn create(
             target_sid,
             agent_kind,
             session_name.as_ref().map(|n| n.as_str().to_owned()),
+            configured,
         )
         .await
         .map_err(|e| match e.kind() {
@@ -746,13 +747,13 @@ pub(crate) async fn create(
                 ErrorCode::UnknownAgent,
                 format!("unknown sessionId: {raw_sid}"),
             ),
-            _ if agent_kind == axo_agent::AgentKind::Agy => {
+            _ if configured || agent_kind == axo_agent::AgentKind::Agy => {
                 ManagedError::new(ErrorCode::AgentUnavailable, e.to_string())
             }
             _ => ManagedError::new(ErrorCode::Internal, e.to_string()),
         })?
     } else {
-        sessions::create_in(
+        let record = sessions::create_in(
             core,
             folder,
             sessions::Transcript::New,
@@ -772,18 +773,27 @@ pub(crate) async fn create(
                 ErrorCode::Internal
             };
             ManagedError::new(code, e.to_string())
-        })?
+        })?;
+        (record, None)
+    };
+
+    let id = record.id;
+    let cleanup = async {
+        if let Some(attachment) = opened {
+            attachment.undo().await
+        } else if params.session_id.is_none() {
+            sessions::close(core, id).await
+        } else {
+            Ok(())
+        }
+        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))
     };
 
     let record = if configured {
         match configure_created(core, &record, agent_kind, model, params.thinking_level).await {
             Ok(updated) => updated,
             Err(error) => {
-                if params.session_id.is_none() {
-                    sessions::close(core, record.id)
-                        .await
-                        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
-                }
+                cleanup.await?;
                 return Err(ManagedError::new(
                     ErrorCode::AgentUnavailable,
                     error.to_string(),
@@ -814,10 +824,8 @@ pub(crate) async fn create(
             .await
     };
     if let Err(err) = owner_result {
-        if configured && params.session_id.is_none() {
-            sessions::close(core, record.id)
-                .await
-                .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        if configured {
+            cleanup.await?;
         }
         log::warn!(
             "event=managed_agents.record_owner_failed session_id={} reason={err}",

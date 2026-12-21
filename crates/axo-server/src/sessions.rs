@@ -848,6 +848,19 @@ async fn attached_record(
     Ok(record)
 }
 
+pub(crate) struct OpenedAttachment {
+    handle: SessionHandle,
+    rollback: axo_store::AttachmentRollback,
+}
+
+impl OpenedAttachment {
+    pub(crate) async fn undo(self) -> io::Result<()> {
+        self.handle
+            .call(move |session| Box::pin(session.undo_attachment(self.rollback)))
+            .await?
+    }
+}
+
 /// Attaches live agent + terminal compute to an existing log-only or archived session.
 /// If the session is already open in `core.registry`, returns its current record without restarting.
 pub(crate) async fn attach_compute(
@@ -855,9 +868,10 @@ pub(crate) async fn attach_compute(
     session_id: SessionId,
     agent: axo_protocol::agent::AgentKind,
     name_override: Option<String>,
-) -> io::Result<SessionRecord> {
+    configured: bool,
+) -> io::Result<(SessionRecord, Option<OpenedAttachment>)> {
     if let Ok(existing) = handle(core, session_id) {
-        return attached_record(existing, agent).await;
+        return attached_record(existing, agent).await.map(|record| (record, None));
     }
     let _reopening = Reopening::begin(core, session_id)?;
     let restored = crate::relay_host::restore_transcript(
@@ -875,7 +889,7 @@ pub(crate) async fn attach_compute(
         ));
     }
     if let Ok(existing) = handle(core, session_id) {
-        return attached_record(existing, agent).await;
+        return attached_record(existing, agent).await.map(|record| (record, None));
     }
     let pane_id = new_uuid_v4()?;
     let split_id = new_uuid_v4()?;
@@ -886,7 +900,7 @@ pub(crate) async fn attach_compute(
         )?),
         _ => None,
     };
-    let stored = core
+    let (stored, rollback) = core
         .store
         .call(move |database| {
             if agent == axo_agent::AgentKind::Agy {
@@ -904,8 +918,19 @@ pub(crate) async fn attach_compute(
         })
         .await?;
     let (waiter, started) = oneshot::channel();
-    let handle = session::open(core, stored, PiStart::Now, Some(waiter)).await?;
+    let handle = match session::open(core, stored, PiStart::Now, Some(waiter)).await {
+        Ok(handle) => handle,
+        Err(error) => {
+            core.store.call(move |db| rollback.restore(db)).await?;
+            return Err(error);
+        }
+    };
+    let opened = OpenedAttachment { handle, rollback };
     if let Err(error) = wait_for_start(started).await {
+        if configured {
+            opened.undo().await?;
+            return Err(error);
+        }
         if agent == axo_agent::AgentKind::Agy {
             return Err(error);
         }
@@ -913,7 +938,8 @@ pub(crate) async fn attach_compute(
             "event=session.attach_compute_unavailable session_id={session_id} reason={error}"
         );
     }
-    handle.with(|session| session.record()).await
+    let record = opened.handle.with(|session| session.record()).await?;
+    Ok((record, Some(opened)))
 }
 
 /// Records the latest client's viewport and sizes every pane no client is attached to.
