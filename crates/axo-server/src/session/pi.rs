@@ -1830,7 +1830,7 @@ impl Session {
         self.drain_bound_prompts();
     }
 
-    fn drain_bound_prompts(&mut self) {
+    pub(crate) fn drain_bound_prompts(&mut self) {
         let id = self.id;
         let Some(pi) = &mut self.pi else { return };
         if !pi.connected() {

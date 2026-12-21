@@ -97,6 +97,57 @@ pub fn find_agent_owner_by_idempotency_key(
         .map_err(io::Error::other)
 }
 
+/// An owner row has only one key. Additional attachments and the first
+/// mode-aware replay of a legacy key use the session ledger, scoped to the
+/// session for erasure but looked up across targets for conflict detection.
+const CREATE_OP: &str = "agents_create";
+
+pub fn record_create_replay(
+    db: &Connection,
+    principal: &Principal,
+    key: &IdempotencyKey,
+    session: SessionId,
+    fingerprint: &Fingerprint,
+) -> io::Result<()> {
+    crate::record_session_idempotency(
+        db,
+        &principal.canonical_key(),
+        CREATE_OP,
+        &session.to_string(),
+        key.as_str(),
+        fingerprint,
+        "null",
+    )
+}
+
+pub fn find_create_replay(
+    db: &Connection,
+    principal: &Principal,
+    key: &IdempotencyKey,
+) -> io::Result<Option<(SessionId, Fingerprint)>> {
+    let pinned = db
+        .query_row(
+            "SELECT scope_id, fingerprint FROM session_idempotency
+             WHERE principal = ? AND op = ? AND idem_key = ?",
+            params![principal.canonical_key(), CREATE_OP, key.as_str()],
+            |row| {
+                let id = stored_session_id(row.get(0)?)?;
+                let fp = Fingerprint::parse(row.get::<_, String>(1)?).map_err(sql_parse_err)?;
+                Ok((id, fp))
+            },
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    if pinned.is_some() {
+        return Ok(pinned);
+    }
+    let Some(owner) = find_agent_owner_by_idempotency_key(db, principal, key)? else {
+        return Ok(None);
+    };
+    let fp = owner.fingerprint.ok_or_else(|| io::Error::other("missing create fingerprint"))?;
+    Ok(Some((owner.session_id, fp)))
+}
+
 pub fn list_session_ids_owned_by(
     database: &Connection,
     principal: &Principal,
