@@ -20,7 +20,9 @@ function fleet({ placementSql = sqlStorage(), alpha = ["pi"], beta = ["agy"], re
     { label: "alpha", hostKind: cloud ? "cloud" : "mac", hostId: "00000000-0000-4000-8000-000000000003" },
     { label: "beta", hostId: "00000000-0000-4000-8000-000000000004" },
   ];
-  const cloudRuntime = cloud ? cloudRuntimeFixture().runtime : undefined;
+  const cloudFixture = cloud ? cloudRuntimeFixture() : undefined;
+  const cloudRuntime = cloudFixture?.runtime;
+  if (cloud) ManagedAgentMetadata.migrate(placementSql);
   const creates = [];
   const writes = [];
   const requests = [];
@@ -41,8 +43,9 @@ function fleet({ placementSql = sqlStorage(), alpha = ["pi"], beta = ["agy"], re
       return { async command(method, params) {
         writes.push([method, params]);
         return { result: { saved } };
-      }, async presence() { return { online: catalog !== "offline" }; }, async mcpCall({ frame }) {
-        if (host.hostKind === "cloud") return cloudMcpCall(cloudRuntime, frame);
+      }, async presence() { return { online: catalog !== "offline" }; }, async mcpCall(input) {
+        const { frame } = input;
+        if (host.hostKind === "cloud") return registry.call(input, true, request => cloudMcpCall(cloudRuntime, request.frame));
         const first = host.label === "alpha";
         if (frame.method === "server/discover" || frame.method === "initialize") {
           if (catalog === "failed") return { error: { code: -32005, message: "Unavailable" } };
@@ -113,7 +116,7 @@ function fleet({ placementSql = sqlStorage(), alpha = ["pi"], beta = ["agy"], re
   const discover = async (method, host) => (await settings(method, host))?.harnesses;
   const createSession = () => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
     name: "sessions_create", args: { idempotencyKey: "create-log" }, env: {}, exports, ctx: { exports } });
-  return { cloudRuntime, rpc, requests, writes, creates, create, createSession, discover, settings };
+  return { cloudFixture, cloudRuntime, rpc, requests, writes, creates, create, createSession, discover, settings };
 }
 
 test("automatic creation selects a host advertising the requested or inherited harness", async () => {
@@ -369,4 +372,17 @@ test("competing automatic placements never dispatch the same client key to two h
   const results = await Promise.all([left.create({ harness: "agy" }), right.create({ harness: "agy" })]);
   assert.ok(results.some(result => !result.isError));
   assert.equal(new Set([...left.creates, ...right.creates].map(([host]) => host)).size, 1);
+});
+
+test("cloud replay cannot report success after the original model change failed to commit", async () => {
+  const { create, cloudFixture, cloudRuntime } = fleet({ cloud: true });
+  cloudFixture.failAt(1);
+  const args = { harness: "pi", model: "automodel" };
+  assert.equal((await create(args)).isError, true);
+  const id = cloudRuntime.creation("create-child");
+  assert.ok(id, "the session was allocated before the model transcript write failed");
+  const replay = await create(args);
+  assert.equal(replay.isError, true, JSON.stringify(replay));
+  assert.match(replay.structuredContent.error.message, /confirm/);
+  assert.equal(cloudRuntime.creation("create-child"), id);
 });

@@ -196,6 +196,7 @@ type McpHostStub = {
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
   mcpCall(input: {
     placement?: CreatePlacement;
+    cloudCreate?: boolean;
     accountId: string;
     clientId: string;
     frame: unknown;
@@ -1965,7 +1966,8 @@ async function executeManagedAgentToolOnHost(input: {
     method: "tools/call",
     params: forwardedParams,
   };
-  const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx);
+  const outcome = await callHostMcp(accountId, target.hostId, clientId, access, frame, computeDeadlineMs(frame), ctx,
+    toolName === "agents_create" && target.kind === CLOUD_HOST_KIND);
 
   if (keystoneEnabled) {
     const payload = extractHostToolPayload(outcome);
@@ -2435,12 +2437,13 @@ async function callHostMcp(
   frame: unknown,
   deadlineMs: number,
   ctx: ExecutionContext,
+  cloudCreate = false,
 ): Promise<HostCommandOutcome> {
   const hostStub = ctx.exports.AxoHostDO.getByName(
     hostDOName(accountId, hostId),
   ) as unknown as McpHostStub;
   try {
-    return await hostStub.mcpCall({ accountId, clientId, access, frame, deadlineMs });
+    return await hostStub.mcpCall({ accountId, clientId, access, frame, deadlineMs, cloudCreate });
   } catch {
     return { error: { code: -32005, message: "Host unreachable" } };
   }

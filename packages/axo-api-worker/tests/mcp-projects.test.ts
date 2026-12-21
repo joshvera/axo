@@ -528,3 +528,19 @@ test("project coordinator and session models round-trip independently through MC
   assert.equal(remaining.coordinatorModel, undefined);
   assert.deepEqual(remaining.sessionModel, sessionModel);
 });
+
+test("confirmed cloud model creation replays without reverting later effort edits", async t => {
+  const h = await harness();
+  t.after(() => h.close());
+  const { headers } = await signInNative(h, crypto.randomUUID());
+  const args = { idempotencyKey: "cloud-receipt", workspace: "file://axo_cloud/", harness: "pi", model: "automodel" };
+  const first = await callTool(h, headers, "agents_create", args);
+  assert.equal(first.data.created, true, JSON.stringify(first));
+  const agent = first.data.agent;
+  assert.ok(agent && typeof agent === "object" && "id" in agent && typeof agent.id === "string");
+  const edited = await callTool(h, headers, "agents_configure", { agentId: agent.id, thinkingLevel: "high" });
+  assert.equal(edited.isError, false, JSON.stringify(edited));
+  const replay = await callTool(h, headers, "agents_create", args);
+  assert.equal(replay.data.created, false, JSON.stringify(replay));
+  assert.partialDeepStrictEqual(replay.data.agent, { id: agent.id, thinkingLevel: "high" });
+});
