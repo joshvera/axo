@@ -5,39 +5,59 @@ Unix-only prototype in `axo_agent::antigravity`. Call `discover(home)` (absolute
 for initialize-only capabilities. The provisional version gate accepts 1.x
 from 1.6.1 with matching ACP identity and protocol v1. Only 1.6.1 was probed.
 
-For a new session, pass the receiver from `command_channel()` to
-`Installed::run(cwd, requests, report)`. Wait for `AgentEvent::Bound` and the following
-`antigravity.entitlement` event before issuing commands. Only the exact
-`g1-ultra-tier` and `Google AI Ultra` pair admits prompts. Missing, managed
-or contradictory metadata closes the session. The event carries a static
-tier label, eligibility, account evidence presence and Helium Medium availability.
-No account identifier or provider-supplied display text is forwarded. Acceptance means written to stdin. One prompt can run at a
-time. Cancellation waits for the prompt response before admitting more work.
-A transport failure ends the link without replay. Frames and accumulated
-assistant text are bounded at 4 MiB. Only assistant text streams.
+## Opt-in single turn
 
-Registration stops at the public module, NAME and CAPABILITIES. Adding to
-AgentKind::ALL also exposes server discovery and MCP. Keep that gated until
-axod owns headless launch, process trees, transcript storage and recovery.
-No Pi bridge, TUI, supervision or live agent selector changes.
+Use `antigravity::discover(home).await?.helium_medium(prompt).await` for one
+isolated text request. This consumes the installation handle and returns
+`Result<String, TurnError>`. Only agy 1.6.1 is enabled on this path. The caller
+supplies no workspace, commands, settings, model or account. The ignored smoke
+test calls this same API. The ignored preflight stops before sending text.
 
-## Helium Medium on agy 1.6.1
+- Each call creates a private temporary root with a separate empty workspace
+  and fresh CLI state. The profile denies file reads and writes, commands,
+  unsandboxed execution, URL reads and execution, and MCP. The harness checks
+  the directory and profile before dispatch and after shutdown, removes the
+  root on return and attempts removal on cancellation. HOME and native Google
+  sign-in remain available. These rules depend on the CLI for enforcement.
+- The harness requires the exact `g1-ultra-tier` and `Google AI Ultra` pair
+  from `session/new`, positive eligibility and an offer of
+  `gemini-helium-medium`. It sets `model=gemini-helium` and then
+  `thought_level=medium`. It requires accepted selection and matching
+  `pi.state` for provider `antigravity` before submitting text.
+- Success requires assistant text, `end_turn` and clean shutdown and cleanup.
+  `TurnError::NotSent` means dispatch never started. Treat
+  `TurnError::Indeterminate`, caller cancellation and process loss as possible
+  execution, including when cleanup failed. Never automatically resubmit.
+  Each invocation opens one link. There is no durable receipt across calls.
 
-For an isolated run, call `with_fresh_state` with a new directory outside the
-workspace. This restricts inherited environment variables and redirects CLI state
-and logs plus TMPDIR. It retains HOME and native Google sign-in. It neither
-changes accounts nor confines filesystem access. Clean up the directory
-after the link exits.
+The adapter drains immediately readable ACP frames before sending, refusing
+partial frames and excessive backlog. A change can still arrive between the
+last read and the write, or remain invisible until the runtime reports input
+ready. Profile and workspace checks also cannot prevent concurrent writes.
+ACP does not atomically bind model, effort or billing to the prompt. Observed
+drift invalidates the link, but cancellation cannot undo usage.
 
-After confirming eligibility, use `set_model(Some(("antigravity", "gemini-helium")), Some("medium"), timeout)`.
-The combined CLI model ID is `gemini-helium-medium`. ACP selection uses two
-`session/set_config_option` calls, first `model`, then `thought_level`.
-Selecting only the model left effort at high in a real session. Wait for
-acceptance and `pi.state` before prompting. A partial switch fails the link.
-General catalog/UI capabilities stay off. The ignored `installed_helium_selection`
-test uses a fresh workspace and state and never prompts.
+## Offline evidence for independent review
 
-## Re-review evidence against 1a9f5ea7
+At 1db5cb7b the buffered-drift regression went from a dispatched prompt to
+zero sends, including a partial frame. Before 936b7bb7 the low-level fixture
+sent text with neither the deny profile nor model selection, even when the
+combined model was unavailable. The single-turn fixture now verifies the
+profile and order of operations, zero sends on failed prerequisites, cleanup
+on cancellation and one dispatch on reply loss or empty completion.
+The focused offline suite passed 27 tests with three native tests ignored.
+The current entry point has not been exercised with live generation.
+
+## Lower-level harness
+
+`Installed::run` with `command_channel()` remains a general link for adapter
+work. `with_fresh_state` redirects storage and restricts inherited environment
+variables. Neither alone enforces the full single-turn policy. Acceptance of
+a send only confirms writing to stdin. One prompt can run at a time. Frames
+and accumulated assistant text are bounded at 4 MiB. Public registration,
+UI, supervision, durable transcript storage and recovery remain out of scope.
+
+## Earlier harness review against 1a9f5ea7
 
 All six issues had failing offline assertions before their respective fixes.
 The offline Python 3 peer runs over actual child stdio.
@@ -74,7 +94,7 @@ Do not repeat the ignored generation test without new authorization.
   cross-link deduplication, transcript-backed stop targets, restart, resume,
   followUp and supervision require broader work.
 - Review tool and profile isolation, descendant escape, provider logs and
-  quota semantics separately. The smoke's temporary deny rules are test-specific.
+  quota semantics separately.
   No ACP client tools, grants or MCP servers were supplied. No independent
   audit of provider-internal operations was performed.
 - Keep UI/catalog registration gated pending compatibility checks for older
