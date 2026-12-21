@@ -191,15 +191,6 @@ function isAfterHostCursor(agent: Record<string, unknown>, hostCursor: string | 
 // It is never evidence that a harness is installed.
 const LEGACY_HARNESSES = new Set(["pi", "codex", "opencode", "claude-code"]);
 const HostCatalog = HarnessCapabilitySchema.passthrough().array();
-const DEFAULT_MANAGED_AGENTS_CAPABILITIES = {
-  version: EXTENSION_VERSION,
-  harnesses: [],
-  isolation: "workspace",
-  workspaces: "path",
-  delete: ["archive", "erase"],
-  history: ["messages"],
-};
-
 type McpHostStub = {
   presence?(): Promise<{ online: boolean; hostGeneration: string | null }>;
   command(method: string, params: unknown): Promise<HostCommandOutcome>;
@@ -338,19 +329,20 @@ export async function serveAccountManagedAgentsMcp(
           ? rawRequestedVersion
           : fallbackVersion;
       const loggedRequestedVersion = classifyRequestedProtocolVersion(rawRequestedVersion);
-      const caps = {
-        ...(await discoverFleetCapabilities(caller.accountId, clientId, access, hosts, ctx)),
+      const fleet = await discoverFleetCapabilities(caller.accountId, clientId, access, hosts, ctx);
+      const managed = fleet ? { [EXTENSION_ID]: {
+        ...fleet,
         ...(hasKeystone(env) ? { offlineQueue: true } : {}),
         supervision: true,
         sessions: true,
-      };
+      } } : {};
       const onlineNames = hosts.filter((h) => h.online).map((h) => h.name);
       const hostHint = onlineNames.length
         ? `Online machines: ${onlineNames.join(", ")}.`
         : "No machines are currently online.";
       const extMap: Record<string, unknown> =
         profile === "managed-agents"
-          ? { [EXTENSION_ID]: caps, [TASKS_EXTENSION_ID]: {} }
+          ? { ...managed, [TASKS_EXTENSION_ID]: {} }
           : profile === "timers"
             ? { [TIMERS_PROTOCOL_ID]: FLEET_TIMERS_CAPABILITIES }
             : profile === "terminals"
@@ -362,7 +354,7 @@ export async function serveAccountManagedAgentsMcp(
                   : profile === "elicitations"
                     ? {}
                     : {
-                        [EXTENSION_ID]: caps,
+                        ...managed,
                         [SESSIONS_EXTENSION_ID]: FLEET_SESSIONS_CAPABILITIES,
                         [PROJECTS_EXTENSION_ID]: FLEET_PROJECTS_CAPABILITIES,
                         [TASKS_EXTENSION_ID]: {},
@@ -557,9 +549,7 @@ export async function serveHostManagedAgentsMcp(
     return jsonRpcResult(body.id, { tools });
   }
   if (!target.online && (body.method === "initialize" || body.method === "server/discover")) {
-    const settings = { ...DEFAULT_MANAGED_AGENTS_CAPABILITIES, sessions: true,
-      ...(hasKeystone(env) ? { offlineQueue: true } : {}) };
-    const extensions = { [EXTENSION_ID]: settings };
+    const extensions = {};
     return jsonRpcResult(body.id, { protocolVersion: SUPPORTED_PROTOCOL_VERSIONS[0],
       serverInfo: { name: "axo-host", version: BUILD }, capabilities: { tools: {}, extensions, experimental: extensions } });
   }
@@ -2013,6 +2003,8 @@ async function handleFleetTaskMethod(
 // Only an omitted catalog can participate in legacy routing. Reject malformed
 // extension maps instead of treating a bad response as an older host.
 function managedAgentsExtension(caps: Record<string, unknown>): Record<string, unknown> | null {
+  // An updated daemon with no installations omits the nonempty-only extension.
+  if (isRecord(caps.experimental) && Object.hasOwn(caps.experimental, "dev.joshvera.axo/no-installed-agents")) return null;
   let legacy: Record<string, unknown> | undefined;
   for (const extensions of [caps.extensions, caps.experimental]) {
     if (extensions === undefined) continue;
@@ -2059,7 +2051,7 @@ async function discoverFleetCapabilities(
   access: AgentAccessLevel,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
-): Promise<Record<string, unknown>> {
+) {
   const available = await discoverManagedHosts(accountId, clientId, access, hosts, ctx);
   const harnesses = new Map<string, Record<string, unknown>>();
   for (const { catalog } of available) {
@@ -2068,9 +2060,18 @@ async function discoverFleetCapabilities(
       if (!harnesses.has(harness.id)) harnesses.set(harness.id, harness);
     }
   }
+  if (!harnesses.size) return null;
+  // Host selection varies by harness. Only promise guarantees shared by the fleet.
+  const supportsDelete = (mode: string) => available.every(({ extension }) =>
+    Array.isArray(extension.delete) ? extension.delete.includes(mode) : mode === "archive");
+  const deletion = ["archive", "erase"].filter(supportsDelete);
+  if (!deletion.length) return null;
   return {
-    ...DEFAULT_MANAGED_AGENTS_CAPABILITIES,
-    ...available.find(probe => probe.catalog !== undefined)?.extension,
+    version: EXTENSION_VERSION,
+    isolation: available.every(({ extension }) => extension.isolation === "workspace") ? "workspace" : "none",
+    workspaces: "path",
+    delete: deletion,
+    history: ["messages"],
     harnesses: [...harnesses.values()],
   };
 }

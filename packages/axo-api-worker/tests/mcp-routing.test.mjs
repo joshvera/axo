@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { EXTENSION_ID } from "../../../mcp/managed-agents/schema/draft/schema.ts";
+import { EXTENSION_ID, ExtensionSettingsSchema } from "../../../mcp/managed-agents/schema/draft/schema.ts";
 import { newSessionToken, formatSessionToken } from "../src/auth/session.ts";
 import { callAccountTool, serveAccountManagedAgentsMcp, serveHostManagedAgentsMcp } from "../src/mcp/account-tools.ts";
 
@@ -29,9 +29,14 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
         if (frame.method === "server/discover" || frame.method === "initialize") {
           if (catalog === "failed") return { error: { code: -32005, message: "Unavailable" } };
           const extension = catalog === "broken-extension" ? null : catalog === "legacy" || catalog === "absent" ? {} : {
-            harnesses: catalog?.map(item => typeof item === "string" ? { id: item, deliveries: ["turn"] } : item) ?? null,
+            isolation: first ? "workspace" : "none",
+            delete: first ? ["archive", "erase"] : ["archive"],
+            history: ["messages"],
+            harnesses: Array.isArray(catalog) ? catalog.map(item => typeof item === "string" ? { id: item, deliveries: ["turn"] } : item) : null,
           };
-          const capabilities = catalog === "absent" ? {} : {
+          const capabilities = catalog === "no-installed" ? {
+            experimental: { "dev.joshvera.axo/no-installed-agents": {} },
+          } : catalog === "absent" ? {} : {
             extensions: { [EXTENSION_ID]: {} },
             [first ? "extensions" : "experimental"]: { [EXTENSION_ID]: extension },
           };
@@ -45,7 +50,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   };
   const create = args => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
     name: "agents_create", args: { idempotencyKey: "create-child", ...args }, env: {}, exports, ctx: { exports } });
-  const discover = async (method, host) => {
+  const settings = async (method, host) => {
     const request = new Request("https://test.invalid/mcp", {
       method: "POST",
       headers: { Authorization: "Bearer " + formatSessionToken(newSessionToken(accountId)) },
@@ -62,9 +67,18 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
     } else if (!host) {
       assert.deepEqual(result.capabilities.experimental, result.capabilities.extensions);
     }
-    return result.capabilities.extensions[EXTENSION_ID].harnesses;
+    const managed = result.capabilities.extensions?.[EXTENSION_ID];
+    if (managed === undefined) {
+      assert.equal(result.capabilities.experimental?.[EXTENSION_ID], undefined);
+      assert.ok(result.capabilities.tools);
+      return undefined;
+    }
+    assert.ok(managed.harnesses.length > 0, "managed-agents requires a nonempty catalog");
+    ExtensionSettingsSchema.parse(managed);
+    return managed;
   };
-  return { creates, create, discover };
+  const discover = async (method, host) => (await settings(method, host))?.harnesses;
+  return { creates, create, discover, settings };
 }
 
 test("automatic creation selects a host advertising the requested or inherited harness", async () => {
@@ -126,10 +140,10 @@ test("creation without a harness or project default never reaches a host", async
   assert.deepEqual(creates, []);
   assert.equal(result.structuredContent.error.code, "invalidArgument");
 });
-for (const catalog of ["failed", "offline", [], null, "broken-extension", [{ id: "pi" }]]) {
+for (const catalog of ["no-installed", "failed", "offline", [], null, "broken-extension", [{ id: "pi" }]]) {
   test(`fleet discovery never invents harnesses for ${JSON.stringify(catalog)} hosts`, async () => {
     const { discover, create, creates } = fleet({ alpha: catalog, beta: catalog });
-    for (const method of ["initialize", "server/discover"]) assert.deepEqual(await discover(method), []);
+    for (const method of ["initialize", "server/discover"]) assert.equal(await discover(method), undefined);
     const result = await create({ harness: "pi" });
     assert.deepEqual(creates, []);
     assert.equal(result.structuredContent.error.code, "agentUnavailable");
@@ -163,7 +177,7 @@ test("per-host discovery reports no offline harnesses and the cloud host’s act
   const offline = fleet({ alpha: "offline" });
   const cloud = fleet({ cloud: true });
   for (const method of ["initialize", "server/discover"]) {
-    assert.deepEqual(await offline.discover(method, "alpha"), []);
+    assert.equal(await offline.discover(method, "alpha"), undefined);
     assert.deepEqual(await cloud.discover(method, "alpha"), [{ id: "pi", deliveries: ["turn"] }]);
   }
 });
@@ -174,4 +188,13 @@ test("fleet keeps the selected host’s deliveries and model limits for duplicat
   assert.deepEqual(await discover("server/discover"), [selected]);
   await create({ harness: "agy" });
   assert.deepEqual(creates, [["alpha", "agy"]]);
+});
+
+test("a cloud-first fleet only promises isolation and deletion common to both hosts", async () => {
+  const { settings } = fleet({ cloud: true });
+  for (const method of ["initialize", "server/discover"]) {
+    const managed = await settings(method);
+    assert.equal(managed.isolation, "none");
+    assert.deepEqual(managed.delete, ["archive"]);
+  }
 });
