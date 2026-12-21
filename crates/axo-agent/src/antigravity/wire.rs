@@ -155,16 +155,28 @@ impl Connection {
         Ok(true)
     }
 
+    async fn read_response(&mut self, id: u64) -> io::Result<Value> {
+        loop {
+            let frame = self.read().await?;
+            if !self.refuse(&frame).await? && frame.get("method").is_none() {
+                return response(frame, id);
+            }
+        }
+    }
+
+    pub async fn finish_prompt(&mut self, id: u64) -> io::Result<()> {
+        let result = self.read_response(id).await?;
+        if !result["stopReason"].is_string() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     async fn request(&mut self, id: u64, method: &str, params: Value) -> io::Result<Value> {
         timeout(START, async {
             self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
                 .await?;
-            loop {
-                let frame = self.read().await?;
-                if !self.refuse(&frame).await? && frame.get("method").is_none() {
-                    return response(frame, id);
-                }
-            }
+            self.read_response(id).await
         })
         .await?
     }

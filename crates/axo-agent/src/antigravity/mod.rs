@@ -112,11 +112,9 @@ impl Installed {
         let outcome = async {
             let capabilities = connection.initialize(self.version).await?;
             let session = connection.new_session(&cwd).await?;
-            if !report(AgentEvent::Bound {
+            let bound = report(AgentEvent::Bound {
                 agent_session_id: session.clone(),
-            }) {
-                return Ok(());
-            }
+            });
             let stream_id = axo_protocol::new_uuid_v4()?;
             let mut sequence = 0;
             let mut publish = |event: Emitted| {
@@ -129,7 +127,9 @@ impl Installed {
                     data: event.data,
                 })
             };
-            drive(&mut connection, &session, requests, &mut publish).await?;
+            if bound {
+                drive(&mut connection, &session, requests, &mut publish).await?;
+            }
             if capabilities["sessionCapabilities"]["close"].is_object() {
                 connection.close_session(&session).await?;
             }
@@ -177,7 +177,7 @@ async fn drive(
             frame = connection.read() => Input::Frame(frame?),
         };
         match input {
-            Input::Request(None) => return Ok(()),
+            Input::Request(None) => break,
             Input::Request(Some(request)) => {
                 if request.reply.is_closed() {
                     continue;
@@ -185,7 +185,7 @@ async fn drive(
                 let result = match request.action {
                     Action::Shutdown => {
                         let _ = request.reply.send(Ok(Accepted));
-                        return Ok(());
+                        break;
                     }
                     Action::Send {
                         text,
@@ -214,7 +214,7 @@ async fn drive(
                                     .into_iter()
                                     .all(&mut *publish)
                             {
-                                return Ok(());
+                                break;
                             }
                             Accepted
                         }
@@ -250,7 +250,7 @@ async fn drive(
                             .configure(&mut id, session, &model, &effort)
                             .await?;
                         if !publish(events::pi_state(NAME, &model, &effort)) {
-                            return Ok(());
+                            break;
                         }
                         Accepted
                     }
@@ -263,11 +263,31 @@ async fn drive(
                     continue;
                 }
                 if !receive(frame, session, &mut active, publish)? {
-                    return Ok(());
+                    break;
                 }
             }
         }
     }
+
+    // No further commands can be admitted. Never overlap close with a prompt RPC.
+    if let Some(turn) = active {
+        let limit = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = turn.cancelling.map_or(limit, |pending| pending.min(limit));
+        tokio::time::timeout_at(deadline, async {
+            if turn.cancelling.is_none() {
+                connection.cancel(session).await?;
+            }
+            connection.finish_prompt(turn.id).await
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "agy prompt cancellation was not confirmed",
+            )
+        })??;
+    }
+    Ok(())
 }
 
 fn receive(

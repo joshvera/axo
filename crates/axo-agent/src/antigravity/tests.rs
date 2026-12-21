@@ -403,3 +403,132 @@ async fn installed_helium_selection() {
     let last = events.recv().await;
     assert!(last.is_none(), "{last:?}");
 }
+
+const DRAIN: &str = r#"
+send(id=new["id"],result=dict(sessionId="s"))
+turn=prompt("work")
+assert read()==dict(method="session/cancel",params=dict(sessionId="s"))
+chunk("late")
+send(id=turn,method="session/request_permission",params=dict())
+assert read()==dict(id=turn,result=dict(outcome=dict(outcome="cancelled")))
+send(id=turn,result=dict(stopReason="cancelled"))
+close()
+open("drained","w").close()
+"#;
+
+#[tokio::test]
+async fn shutdown_sender_and_reporter_loss_cancel_before_closing() {
+    for exit in ["shutdown", "sender", "reporter"] {
+        let (home, commands, mut events, task) = Fixture::start(DRAIN).await;
+        assert!(matches!(
+            timeout(WAIT, events.recv()).await.unwrap(),
+            Some(AgentEvent::Bound { .. })
+        ));
+        if exit == "reporter" {
+            drop(events);
+        }
+        let accepted = commands.send_message("work", None, None, &[], WAIT).await;
+        if exit != "reporter" {
+            assert_eq!(accepted.unwrap(), Accepted);
+        }
+        if exit == "shutdown" {
+            assert_eq!(commands.shutdown(WAIT).await.unwrap(), Accepted);
+        }
+        drop(commands);
+        timeout(WAIT, task).await.unwrap().unwrap();
+        assert!(
+            home.0.join("drained").exists(),
+            "{exit} must drain before close"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pending_cancel_is_not_resent_and_close_cannot_consume_its_reply() {
+    let (home, commands, mut events, task) = Fixture::start(
+        r#"
+send(id=new["id"],result=dict(sessionId="s"))
+turn=prompt("work")
+assert read()["method"]=="session/cancel"
+# Wait until both cancellation requests have been acknowledged locally.
+with open("release","rb") as gate: gate.read(1)
+send(id=turn,result=dict(stopReason="cancelled"))
+close()
+open("drained","w").close()
+"#,
+    )
+    .await;
+    assert!(matches!(
+        timeout(WAIT, events.recv()).await.unwrap(),
+        Some(AgentEvent::Bound { .. })
+    ));
+    let gate = home.0.join("release");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        commands
+            .send_message("work", None, None, &[], WAIT)
+            .await
+            .unwrap(),
+        Accepted
+    );
+    let mut writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(commands.cancel_turn(WAIT).await.unwrap(), Accepted);
+    }
+    assert_eq!(commands.shutdown(WAIT).await.unwrap(), Accepted);
+    std::io::Write::write_all(&mut writer, b"x").unwrap();
+    timeout(WAIT, task).await.unwrap().unwrap();
+    while let Some(event) = events.recv().await {
+        assert!(!matches!(event, AgentEvent::LinkFailed { .. }), "{event:?}");
+    }
+    assert!(
+        home.0.join("drained").exists(),
+        "close raced prompt response"
+    );
+}
+
+#[tokio::test]
+async fn missing_or_mismatched_cancel_reply_fails_without_sending_close() {
+    for response in ["pass", "send(id=999,result=dict(stopReason='cancelled'))"] {
+        let script = format!(
+            r#"
+send(id=new["id"],result=dict(sessionId="s"))
+prompt("work")
+assert read()["method"]=="session/cancel"
+{response}
+assert sys.stdin.read()==""
+open("eof","w").close()
+"#
+        );
+        let (home, commands, mut events, task) = Fixture::start(&script).await;
+        assert!(matches!(
+            timeout(WAIT, events.recv()).await.unwrap(),
+            Some(AgentEvent::Bound { .. })
+        ));
+        commands
+            .send_message("work", None, None, &[], WAIT)
+            .await
+            .unwrap();
+        commands.shutdown(WAIT).await.unwrap();
+        timeout(WAIT, task).await.unwrap().unwrap();
+        assert!(
+            home.0.join("eof").exists(),
+            "expected cancellation and EOF without close"
+        );
+        let mut failure = false;
+        while let Some(event) = events.recv().await {
+            failure |= matches!(event, AgentEvent::LinkFailed { .. });
+        }
+        assert!(failure);
+    }
+}
