@@ -27,10 +27,14 @@ for line in sys.stdin:
     p=req["params"]
     if m=="initialize":
         reply(protocolVersion=1,agentInfo=dict(name="Antigravity ACP Server",version="1.6.1"),
-            agentCapabilities=dict(loadSession=True,mcpCapabilities=dict(http=True),sessionCapabilities=dict(close=dict())))
+            agentCapabilities=dict(loadSession=True,mcpCapabilities={} if os.path.exists("no-http") else dict(http=True),sessionCapabilities=dict(close=dict())))
     elif m in ["session/new","session/load"]:
         assert p["cwd"]==os.getcwd()
-        assert p["mcpServers"]==[dict(type="http",name="axo",url="http://127.0.0.1:9/mcp",headers=[])]
+        if os.path.exists("unauthenticated"):
+            log("access denied")
+            send(id=req["id"],error=dict(code=-32000,message="Authentication required"))
+            continue
+        if not os.path.exists("no-http"): assert p["mcpServers"]==[dict(type="http",name="axo",url="http://127.0.0.1:9/mcp",headers=[])]
         assert os.environ["AXO_SESSION_CONTEXT"]
         log(m)
         if m=="session/new":reply(sessionId="native",configOptions=options())
@@ -96,8 +100,7 @@ async fn result(f: &Fixture, id: SessionId, sub: &Submission) -> Submission {
     serde_json::from_value(response["submission"].clone()).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn managed_agy_turns() {
+fn scripted_peer(test: &str) -> bool {
     // Isolate executable discovery without mutating the test process environment.
     if std::env::var_os("AXO_TEST_AGY_WORKER").is_none() {
         let root = crate::test_support::test_directory("agy-peer");
@@ -108,15 +111,166 @@ async fn managed_agy_turns() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .env("AXO_TEST_AGY_WORKER", "1")
             .env("AXO_AGY_EXECUTABLE", &peer)
-            .args(["--exact", "agents::agy::managed_agy_turns", "--nocapture"])
+            .args(["--exact", &format!("agents::agy::{test}"), "--nocapture"])
             .status()
             .unwrap();
         fs::remove_dir_all(root).unwrap();
         assert!(status.success());
-        return;
+        return false;
     }
     let peer = std::env::var_os("AXO_AGY_EXECUTABLE").unwrap();
     assert_eq!(fs::read_to_string(peer).unwrap(), PEER);
+    true
+}
+
+#[test]
+fn automatic_routing_excludes_unverified_agy() {
+    let block = crate::agents::mcp_wire::managed_extensions_block();
+    let harnesses = block[axo_managed_agents::EXTENSION_ID]["harnesses"]
+        .as_array()
+        .unwrap();
+    assert!(harnesses.iter().any(|h| h["id"] == "pi"));
+    assert!(!harnesses.iter().any(|h| h["id"] == "agy"));
+}
+
+async fn create(
+    f: &Fixture,
+    target: Option<SessionId>,
+) -> Result<serde_json::Value, axo_managed_agents::ManagedError> {
+    service::create(
+        &f.core,
+        &Principal::Person,
+        CreateParams {
+            idempotency_key: if target.is_some() {
+                "agy-attach"
+            } else {
+                "agy-create"
+            }
+            .into(),
+            harness: "agy".into(),
+            workspace: Some(f.directory.display().to_string()),
+            name: None,
+            emoji: None,
+            session_id: target.map(|id| id.to_string()),
+            model: None,
+            instructions: None,
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_agy_requires_http_and_session_access() {
+    if !scripted_peer("managed_agy_requires_http_and_session_access") {
+        return;
+    }
+    for marker in ["unauthenticated", "no-http"] {
+        let f = Fixture::new().await;
+        fs::write(f.directory.join(marker), "").unwrap();
+        axo_agent::antigravity::discover(&f.directory)
+            .await
+            .unwrap();
+        let error = create(&f, None).await.unwrap_err();
+        assert!(!error.message.contains("Authentication required"));
+
+        let trace = f.directory.join("agy.log");
+        if marker == "unauthenticated" {
+            assert_eq!(fs::read_to_string(trace).unwrap(), "access denied\n");
+        } else {
+            assert!(!trace.exists(), "session/new sent without HTTP MCP");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_agy_attach_failures() {
+    if !scripted_peer("managed_agy_attach_failures") {
+        return;
+    }
+
+    for case in [
+        "cloud",
+        "missing",
+        "empty",
+        "wrong-session",
+        "drift",
+        "unauthenticated",
+        "intact",
+    ] {
+        let f = Fixture::new().await;
+        let created = create(&f, None).await.unwrap();
+        let id = SessionId::parse(created["agent"]["id"].as_str().unwrap()).unwrap();
+        f.wait_for_pi(id).await;
+        crate::ops::set_model(
+            &f.core,
+            id,
+            Some(("antigravity".into(), "gemini-helium".into())),
+            Some(ThinkingLevel::Medium),
+        )
+        .await
+        .unwrap();
+        let path = f.listed(id).unwrap().pi_session_file.unwrap();
+        crate::sessions::close(&f.core, id).await.unwrap();
+        match case {
+            "cloud" => {
+                f.core
+                    .store
+                    .call(move |db| {
+                        axo_store::store_sync_cursor(db, id, 2, "absent")?;
+                        assert!(axo_store::mark_transcript_in_cloud(db, id, 2, "absent")?);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            "missing" => fs::remove_file(&path).unwrap(),
+            "empty" => fs::write(&path, "").unwrap(),
+            "wrong-session" => {
+                let log = fs::read_to_string(&path).unwrap();
+                fs::write(&path, log.replacen(&id.to_string(), "another-session", 1)).unwrap();
+            }
+            "intact" => {
+                let attached = create(&f, Some(id)).await.unwrap();
+                assert_eq!(attached["agent"]["id"], id.to_string());
+                f.wait_for_pi(id).await;
+                let (sub, _) = prompt(&f, id, "restored").await;
+                assert_eq!(
+                    result(&f, id, &sub).await.reply.unwrap().text,
+                    "answer restored"
+                );
+                continue;
+            }
+            marker => fs::write(f.directory.join(marker), "").unwrap(),
+        }
+        for _ in 0..2 {
+            let error = create(&f, Some(id)).await.unwrap_err();
+            assert_eq!(
+                error.code,
+                axo_managed_agents::ErrorCode::AgentUnavailable,
+                "{case}"
+            );
+        }
+        if case == "missing" {
+            assert!(!path.exists())
+        }
+        if case == "empty" {
+            assert_eq!(fs::metadata(path).unwrap().len(), 0)
+        }
+        assert_eq!(
+            fs::read_to_string(f.directory.join("agy.log"))
+                .unwrap()
+                .matches("session/load")
+                .count(),
+            usize::from(case == "drift")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_agy_turns() {
+    if !scripted_peer("managed_agy_turns") {
+        return;
+    }
     let mut f = Fixture::new().await;
     let gate = f.directory.join("gate");
     assert!(
@@ -131,22 +285,7 @@ async fn managed_agy_turns() {
         .write(true)
         .open(&gate)
         .unwrap();
-    let created = service::create(
-        &f.core,
-        &Principal::Person,
-        CreateParams {
-            idempotency_key: "agy-create".into(),
-            harness: "agy".into(),
-            workspace: Some(f.directory.display().to_string()),
-            name: None,
-            emoji: None,
-            session_id: None,
-            model: None,
-            instructions: None,
-        },
-    )
-    .await
-    .unwrap();
+    let created = create(&f, None).await.unwrap();
     assert_eq!(created["agent"]["harness"], "agy");
     let id = SessionId::parse(created["agent"]["id"].as_str().unwrap()).unwrap();
     f.wait_for_pi(id).await;

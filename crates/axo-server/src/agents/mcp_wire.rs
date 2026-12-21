@@ -16,6 +16,9 @@ pub fn server_version() -> &'static str {
 fn managed_agents_capabilities() -> Value {
     let harnesses: Vec<Value> = axo_protocol::agent::AgentKind::ALL
         .iter()
+        // This list drives automatic routing. Installed-agent discovery cannot
+        // attest to agy account access or HTTP MCP, so require explicit selection.
+        .filter(|kind| **kind != axo_protocol::agent::AgentKind::Agy)
         .map(|kind| {
             let caps = kind.capabilities().deliveries;
             let mut deliveries = Vec::new();

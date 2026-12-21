@@ -827,7 +827,18 @@ async fn attached_record(
     existing: SessionHandle,
     agent: axo_agent::AgentKind,
 ) -> io::Result<SessionRecord> {
-    let record = existing.with(|session| session.record()).await?;
+    let record = existing
+        .with(move |session| {
+            let record = session.record();
+            if agent == axo_agent::AgentKind::Agy
+                && record.agent == agent
+                && session.pi_link().is_err()
+            {
+                return Err(io::Error::other("agy is not running"));
+            }
+            Ok(record)
+        })
+        .await??;
     if record.agent != agent && [record.agent, agent].contains(&axo_agent::AgentKind::Agy) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -849,11 +860,14 @@ pub(crate) async fn attach_compute(
         return attached_record(existing, agent).await;
     }
     let _reopening = Reopening::begin(core, session_id)?;
-    let _ = crate::relay_host::restore_transcript(
+    let restored = crate::relay_host::restore_transcript(
         core,
         crate::relay_host::TranscriptRequest::Session(session_id),
     )
     .await;
+    if agent == axo_agent::AgentKind::Agy {
+        restored.map_err(io::Error::other)?;
+    }
     if core.is_stopping() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -875,6 +889,9 @@ pub(crate) async fn attach_compute(
     let stored = core
         .store
         .call(move |database| {
+            if agent == axo_agent::AgentKind::Agy {
+                crate::relay_host::reopened_with_transcript(database, session_id)?;
+            }
             axo_store::attach_compute_to_session(
                 database,
                 session_id,
@@ -889,7 +906,12 @@ pub(crate) async fn attach_compute(
     let (waiter, started) = oneshot::channel();
     let handle = session::open(core, stored, PiStart::Now, Some(waiter)).await?;
     if let Err(error) = wait_for_start(started).await {
-        log::warn!("event=session.attach_compute_unavailable session_id={session_id} reason={error}");
+        if agent == axo_agent::AgentKind::Agy {
+            return Err(error);
+        }
+        log::warn!(
+            "event=session.attach_compute_unavailable session_id={session_id} reason={error}"
+        );
     }
     handle.with(|session| session.record()).await
 }
