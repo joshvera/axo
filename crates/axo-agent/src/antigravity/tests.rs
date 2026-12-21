@@ -37,6 +37,19 @@ impl Fixture {
         mpsc::UnboundedReceiver<AgentEvent>,
         tokio::task::JoinHandle<()>,
     ) {
+        let (home, installed) = Self::install(script).await;
+        let (commands, requests) = command_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let cwd = home.0.clone();
+        let task = tokio::spawn(async move {
+            installed
+                .run(&cwd, requests, |event| tx.send(event).is_ok())
+                .await
+        });
+        (home, commands, rx, task)
+    }
+
+    async fn install(script: &str) -> (Self, Installed) {
         let home = Self(crate::test_directory());
         let bin = home.0.join(".local/bin/agy");
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
@@ -45,7 +58,9 @@ import json, os, sys
 if sys.argv[1:] == ["--version"]:
     print("1.6.1")
     sys.exit()
-assert sys.argv[1:] == ["acp","--stdio","--sandbox","--disable-telemetry","--include-default-customizations=false"]
+assert sys.argv[1:6] == ["acp","--stdio","--sandbox","--disable-telemetry","--include-default-customizations=false"]
+if len(sys.argv)>6:
+    assert sys.argv[6]=="--gemini-dir" and sys.argv[8]=="--cli_log_file" and len(sys.argv)==10
 def read():
     frame = json.loads(input())
     assert frame.pop("jsonrpc") == "2.0"
@@ -83,15 +98,7 @@ assert new["method"] == "session/new" and new["params"] == dict(cwd=os.getcwd(),
         .await
         .unwrap();
         assert_eq!(installed.executable(), bin);
-        let (commands, requests) = command_channel();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let cwd = home.0.clone();
-        let task = tokio::spawn(async move {
-            installed
-                .run(&cwd, requests, |event| tx.send(event).is_ok())
-                .await
-        });
-        (home, commands, rx, task)
+        (home, installed)
     }
 }
 #[tokio::test]
@@ -404,129 +411,15 @@ async fn installed_helium_one_turn() {
 
 async fn installed_session(generate: bool) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-    let root = Fixture(crate::test_directory());
-    fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700)).unwrap();
-    let workspace = root.0.join("work");
-    fs::create_dir(&workspace).unwrap();
-    let state = root.0.join("state");
-    let installed = discover(&home)
-        .await
-        .unwrap()
-        .with_fresh_state(&state)
-        .unwrap();
-    assert_eq!(installed.version.to_string(), "1.6.1");
-    let profile = state.join("antigravity-cli");
-    fs::create_dir(&profile).unwrap();
-    let settings = json!({"permissions":{"deny":[
-        "read_file(*)","write_file(*)","command(*)","unsandboxed(*)",
-        "read_url(*)","execute_url(*)","mcp(*)"
-    ]}});
-    fs::write(
-        profile.join("settings.json"),
-        serde_json::to_vec(&settings).unwrap(),
-    )
-    .unwrap();
-    let (commands, requests) = command_channel();
-    let (tx, mut events) = mpsc::unbounded_channel();
-    let cwd = workspace.clone();
-    let task = tokio::spawn(async move {
-        installed
-            .run(&cwd, requests, |event| tx.send(event).is_ok())
+    let installed = discover(&home).await.unwrap();
+    if generate {
+        let answer = installed
+            .helium_medium("Do not use tools. Reply with exactly AXO_OK and nothing else.")
             .await
-    });
-    let wait = Duration::from_secs(50);
-    let bound = timeout(wait, events.recv()).await.unwrap();
-    if let Some(AgentEvent::LinkFailed { reason }) = &bound {
-        panic!("session failed: {reason}")
-    }
-    assert!(matches!(bound, Some(AgentEvent::Bound { .. })));
-    let Some(AgentEvent::Event { name, data, .. }) = timeout(WAIT, events.recv()).await.unwrap()
-    else {
-        panic!("missing tier")
-    };
-    assert_eq!(name, "antigravity.entitlement");
-    eprintln!("native ACP entitlement {data}");
-    assert_eq!(data["tier"], "g1-ultra-tier");
-    assert_eq!(data["eligible"], true);
-    assert_eq!(data["heliumMedium"], true);
-    let selection = commands.set_model(Some(HELIUM), Some("medium"), wait).await;
-    if !matches!(selection, Ok(Accepted)) {
-        drop(commands);
-        timeout(wait, task).await.unwrap().unwrap();
-        while let Some(event) = events.recv().await {
-            if let AgentEvent::LinkFailed { reason } = event {
-                eprintln!("selection failed: {reason}");
-            }
-        }
-        panic!("no model confirmation; no prompt sent");
-    }
-    let Some(AgentEvent::Event { name, data, .. }) = timeout(WAIT, events.recv()).await.unwrap()
-    else {
-        panic!("missing model confirmation")
-    };
-    assert_eq!(name, "pi.state");
-    assert_eq!(data["model"]["id"], "gemini-helium");
-    assert_eq!(data["thinkingLevel"], "medium");
-    eprintln!("confirmed {data}");
-    assert!(fs::read_dir(&workspace).unwrap().next().is_none());
-    let mut answer = false;
-    let mut streamed = false;
-    let mut settled = false;
-    if generate {
-        let prompt = "Do not use tools. Reply with exactly AXO_OK and nothing else.";
-        let id = axo_protocol::commands::CommandId::try_from(axo_protocol::new_uuid_v4().unwrap())
             .unwrap();
-        eprintln!("dispatching one prompt; no retries");
-        let dispatch = commands
-            .send_message(prompt, None, Some(&id), &[], WAIT)
-            .await;
-        if matches!(dispatch, Ok(Accepted)) {
-            let until = tokio::time::Instant::now() + Duration::from_secs(90);
-            while let Ok(Some(event)) = tokio::time::timeout_at(until, events.recv()).await {
-                match event {
-                    AgentEvent::Event { name, data, .. } if name == "agent.settled" => {
-                        settled = data["stopReason"] == "end_turn";
-                        break;
-                    }
-                    AgentEvent::Event { name, data, .. }
-                        if name == "message.end" && data["message"]["role"] == "assistant" =>
-                    {
-                        answer = data["message"]["content"][0]["text"]
-                            .as_str()
-                            .is_some_and(|t| t.trim() == "AXO_OK");
-                    }
-                    AgentEvent::Event { name, .. } if name == "message.update" => streamed = true,
-                    AgentEvent::LinkFailed { reason } => {
-                        eprintln!("link failed: {reason}");
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    let shutdown = commands.shutdown(WAIT).await;
-    drop(commands);
-    timeout(wait, task).await.unwrap().unwrap();
-    let mut failed = false;
-    while let Some(event) = events.recv().await {
-        if let AgentEvent::LinkFailed { reason } = event {
-            eprintln!("shutdown failed: {reason}");
-            failed = true;
-        }
-    }
-    let empty = fs::read_dir(&workspace).unwrap().next().is_none();
-    let path = root.0.clone();
-    drop(root);
-    assert!(!path.exists() && empty);
-    assert!(!failed && matches!(shutdown, Ok(Accepted)));
-    eprintln!("shutdown complete, workspace empty, temporary state removed");
-    if generate {
-        assert!(
-            streamed && settled && answer,
-            "no verified AXO_OK turn; do not retry"
-        );
-        eprintln!("streamed AXO_OK and received end_turn");
+        assert!(answer.trim() == "AXO_OK", "unexpected reply; do not retry");
+    } else {
+        installed.isolated_turn(None).await.unwrap();
     }
 }
 
@@ -982,4 +875,147 @@ for line in sys.stdin:
         );
         assert_ne!(prompt.ok(), Some(Accepted));
     }
+}
+
+const SINGLE_PEER: &str = r#"
+from pathlib import Path
+audit=Path(__file__).parent
+def record(line):
+    with (audit/"trace").open("a") as f: print(line,file=f)
+state=Path(sys.argv[7])
+record(str(state.parent))
+assert state.parent==Path.cwd().parent and state!=Path.cwd()
+assert Path(sys.argv[9]).parent==state and Path(os.environ["TMPDIR"])==state
+assert (state.parent.stat().st_mode & 0o077)==0
+assert not list(Path.cwd().iterdir())
+settings=state/"antigravity-cli"/"settings.json"
+deny=["read_file(*)","write_file(*)","command(*)","unsandboxed(*)","read_url(*)","execute_url(*)","mcp(*)"]
+if settings.exists() and json.loads(settings.read_text())==dict(permissions=dict(deny=deny)):
+    record("restricted")
+def options(model,level):
+    return [dict(id="model",currentValue=model,options=[dict(value="gemini-helium")]),
+            dict(id="thought_level",currentValue=level,options=[dict(value="medium")])]
+models=[] if case=="unavailable" else [dict(modelId="gemini-helium-medium")]
+result=dict(sessionId="s",models=dict(availableModels=models),configOptions=options("neon","high"))
+if case=="unknown": result["_meta"]=dict()
+send(id=new["id"],result=result)
+for line in sys.stdin:
+    req=json.loads(line)
+    if req["method"]=="session/set_config_option":
+        key=req["params"]["configId"]
+        assert req["params"]["value"]==dict(model="gemini-helium",thought_level="medium")[key]
+        record(key)
+        if case=="rejected":
+            send(id=req["id"],error=dict(code=-1,message="rejected"))
+            continue
+        level="high" if key=="model" or case=="wrong effort" else "medium"
+        model="neon" if case=="wrong model" else "gemini-helium"
+        if case=="dirty": Path("unexpected").touch()
+        if case=="profile": settings.write_text('{"permissions":{"allow":["command(*)"]}}')
+        if case=="no effort":
+            send(id=req["id"],result=dict(configOptions=options(model,level)[:1]))
+            continue
+        if case=="drift" and key=="thought_level":
+            reply=dict(jsonrpc="2.0",id=req["id"],result=dict(configOptions=options(model,level)))
+            drift=dict(jsonrpc="2.0",method="session/update",params=dict(sessionId="s",update=dict(sessionUpdate="config_option_update",configOptions=options(model,"high"))))
+            os.write(1,(json.dumps(reply)+"\n"+json.dumps(drift)+"\n").encode())
+            continue
+        send(id=req["id"],result=dict(configOptions=options(model,level)))
+    elif req["method"]=="session/prompt":
+        record("sent")
+        assert req["params"]==dict(sessionId="s",prompt=[dict(type="text",text="one")])
+        if case=="lost": sys.exit()
+        if case=="hold": continue
+        if case=="empty":
+            send(id=req["id"],result=dict(stopReason="end_turn"))
+            continue
+        chunk("Ax")
+        chunk("o")
+        send(id=req["id"],result=dict(stopReason="end_turn"))
+    elif req["method"]=="session/close":
+        record("closed")
+        send(id=req["id"],result=dict())
+"#;
+
+async fn single_peer(case: &str) -> (Vec<String>, Result<String, TurnError>) {
+    let (home, installed) = Fixture::install(&format!("case={case:?}\n{SINGLE_PEER}")).await;
+    let sent = installed.helium_medium("one").await;
+    let trace = fs::read_to_string(home.0.join(".local/bin/trace")).unwrap();
+    let mut lines = trace.lines();
+    assert!(
+        !Path::new(lines.next().unwrap()).exists(),
+        "temporary root leaked"
+    );
+    (lines.map(str::to_owned).collect(), sent)
+}
+
+#[tokio::test]
+async fn single_turn_requires_the_restrictive_profile_and_verified_selection() {
+    let (trace, ok) = single_peer("success").await;
+    assert_eq!(
+        trace,
+        ["restricted", "model", "thought_level", "sent", "closed"]
+    );
+    assert_eq!(ok.unwrap(), "Axo");
+}
+
+#[tokio::test]
+async fn single_turn_never_sends_without_every_prerequisite() {
+    for case in [
+        "unavailable",
+        "unknown",
+        "rejected",
+        "wrong effort",
+        "wrong model",
+        "no effort",
+        "drift",
+        "dirty",
+        "profile",
+    ] {
+        let (trace, ok) = single_peer(case).await;
+        assert!(
+            !trace.iter().any(|s| s == "sent"),
+            "sent despite {case}: {trace:?}"
+        );
+        assert!(matches!(ok, Err(TurnError::NotSent(_))));
+    }
+}
+
+#[tokio::test]
+async fn single_turn_does_not_retry_an_uncertain_prompt() {
+    for case in ["lost", "empty"] {
+        let (trace, result) = timeout(WAIT, single_peer(case))
+            .await
+            .expect("missing text must not stall shutdown");
+        assert!(
+            matches!(result, Err(TurnError::Indeterminate(_))),
+            "{result:?}"
+        );
+        assert_eq!(trace.iter().filter(|line| *line == "sent").count(), 1);
+        assert_eq!(trace.iter().filter(|line| *line == "restricted").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn dropping_single_turn_after_dispatch_removes_private_state() {
+    let (home, installed) = Fixture::install(&format!("case='hold'\n{SINGLE_PEER}")).await;
+    let trace = home.0.join(".local/bin/trace");
+    let mut turn = Box::pin(installed.helium_medium("one"));
+    let dispatched = async {
+        loop {
+            if let Ok(text) = fs::read_to_string(&trace)
+                && text.ends_with("sent\n")
+            {
+                break PathBuf::from(text.lines().next().unwrap());
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let root = tokio::select! {
+        path = timeout(WAIT, dispatched) => path.expect("fixture never received prompt"),
+        _ = &mut turn => panic!("turn finished while peer withheld its response"),
+    };
+    assert!(root.is_dir());
+    drop(turn);
+    assert!(!root.exists(), "dropped turn leaked its workspace");
 }

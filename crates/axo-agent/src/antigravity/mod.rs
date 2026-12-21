@@ -1,4 +1,5 @@
 //! Opt-in Unix harness. Keep out of AgentKind::ALL until axod can own headless sessions.
+mod single_turn;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -30,6 +31,30 @@ pub const CAPABILITIES: Capabilities = Capabilities {
     slash_commands: false,
     streaming: true,
 };
+
+#[derive(Debug)]
+pub enum TurnError {
+    /// No attempt to write session/prompt.
+    NotSent(io::Error),
+    /// Dispatch started. The provider may have completed or charged for the turn.
+    Indeterminate(io::Error),
+}
+
+impl std::fmt::Display for TurnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotSent(e) => write!(f, "Helium prompt not sent ({e})"),
+            Self::Indeterminate(e) => write!(f, "Helium outcome indeterminate, do not retry ({e})"),
+        }
+    }
+}
+impl std::error::Error for TurnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotSent(error) | Self::Indeterminate(error) => Some(error),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct Installed {
@@ -97,7 +122,10 @@ impl Installed {
         requests: LinkRequests,
         mut report: impl FnMut(AgentEvent) -> bool + Send,
     ) {
-        if let Err(error) = self.follow(cwd, requests, &mut report).await {
+        if let Err(error) = self
+            .follow(cwd, requests, &mut report, &mut || Ok(()))
+            .await
+        {
             report(AgentEvent::LinkFailed {
                 reason: error.to_string(),
             });
@@ -109,6 +137,7 @@ impl Installed {
         cwd: &Path,
         requests: LinkRequests,
         report: &mut (impl FnMut(AgentEvent) -> bool + Send),
+        before_dispatch: &mut (impl FnMut() -> io::Result<()> + Send),
     ) -> io::Result<()> {
         let cwd = cwd.canonicalize()?;
         let mut connection = Connection::spawn(self, &cwd)?;
@@ -146,7 +175,14 @@ impl Installed {
                     "agy session does not confirm Google AI Ultra",
                 ))
             } else if reported {
-                drive(&mut connection, &session, requests, &mut publish).await?
+                drive(
+                    &mut connection,
+                    &session,
+                    requests,
+                    &mut publish,
+                    before_dispatch,
+                )
+                .await?
             } else {
                 None
             };
@@ -183,6 +219,7 @@ async fn drive(
     session: &str,
     mut requests: LinkRequests,
     publish: &mut impl FnMut(Emitted) -> bool,
+    before_dispatch: &mut (impl FnMut() -> io::Result<()> + Send),
 ) -> io::Result<Option<io::Error>> {
     use CommandResult::{Accepted, Rejected};
     use RejectReason::{Busy, Idle, Invalid};
@@ -237,6 +274,7 @@ async fn drive(
                             if request.reply.is_closed() {
                                 continue;
                             }
+                            before_dispatch()?;
                             id += 1;
                             connection
                                 .prompt(id, session, &text)
