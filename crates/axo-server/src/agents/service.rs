@@ -500,6 +500,8 @@ impl CreateLocks {
 struct ConfigurationGate<'a> {
     core: &'a Core,
     id: SessionId,
+    prior: Option<PendingConfiguration>,
+    switch_started: bool,
 }
 
 impl<'a> ConfigurationGate<'a> {
@@ -523,41 +525,46 @@ impl<'a> ConfigurationGate<'a> {
         if !model && !thinking {
             return Ok(None);
         }
-        pending.insert(id, PendingConfiguration { model, thinking });
-        Ok(Some(Self { core, id }))
-    }
-
-    async fn confirmed(self) -> std::io::Result<()> {
-        let id = self.id;
-        sessions::handle(self.core, id)?
-            .with(|session| session.confirm_configuration())
-            .await
+        let prior = pending.insert(id, PendingConfiguration { model, thinking });
+        Ok(Some(Self { core, id, prior, switch_started: false }))
     }
 }
 
 impl Drop for ConfigurationGate<'_> {
     fn drop(&mut self) {
-        // Failed or cancelled switches on live compute keep its queue held.
-        // A failed launch may never have registered a Session to clean up.
-        if !self.core.registry.contains(self.id) {
+        let Some(handle) = self.core.registry.get(self.id) else {
             self.core.creates.clear_configuration_gate(self.id);
+            return;
+        };
+        // Once the command may have reached the harness, only confirmation
+        // can release work. Preflight failure must restore any previous hold.
+        if self.switch_started {
+            return;
+        }
+        if let Some(prior) = self.prior.take() {
+            lock(&self.core.creates.configuring).insert(self.id, prior);
+        } else {
+            self.core.creates.clear_configuration_gate(self.id);
+            handle.post(|session| session.drain_bound_prompts());
         }
     }
 }
 
 async fn configure_created(
-    core: &Core,
+    gate: &mut ConfigurationGate<'_>,
     record: &SessionRecord,
     harness: AgentKind,
     model: Option<(&str, &str)>,
     thinking: Option<ThinkingLevel>,
 ) -> std::io::Result<SessionRecord> {
+    let core = gate.core;
     if record.agent != harness {
         return Err(std::io::Error::other("session runs a different harness"));
     }
     let id = record.id;
     sessions::wait_for_pi(core, id, QUEUED_PROMPT_WAIT).await?;
     let pair = model.map(|(provider, id)| (provider.to_owned(), id.to_owned()));
+    gate.switch_started = true;
     ops::set_model(core, id, pair, thinking).await?;
 
     // Command acceptance can precede pi.state. Only commit the create key
@@ -696,7 +703,7 @@ pub(crate) async fn create(
         None => parent_workspace.unwrap_or_else(|| core.home.clone()),
     };
 
-    let fingerprint = Fingerprint::for_create(
+    let legacy = Fingerprint::for_create(
         &params.harness,
         params.name.as_deref(),
         params.model.as_deref(),
@@ -704,15 +711,15 @@ pub(crate) async fn create(
         params.workspace.as_deref(),
     );
 
-    // Keep legacy fingerprints byte-for-byte compatible. A configured attach
-    // must never replay a successful switch on another session.
+    // A null target means new compute. Preserve configured fingerprints
+    // exactly, including their original thinking level and target.
     let fingerprint = if configured {
         Fingerprint::for_session_op(
             "create:configured:v1",
-            &json!([fingerprint, params.thinking_level, params.session_id]),
+            &json!([legacy, params.thinking_level, params.session_id]),
         )
     } else {
-        fingerprint
+        Fingerprint::for_session_op("create:plain:v2", &json!([legacy, params.session_id]))
     };
 
     // Hold both reservations through owner persistence or failure cleanup.
@@ -725,21 +732,30 @@ pub(crate) async fn create(
     let existing = {
         let principal = principal.clone();
         let key = idem_key.clone();
+        let target = params.session_id.clone();
+        let fp = fingerprint.clone();
         core.store
-            .call(move |db| axo_store::find_agent_owner_by_idempotency_key(db, &principal, &key))
+            .call(move |db| {
+                let Some((id, stored)) = axo_store::find_create_replay(db, &principal, &key)? else {
+                    return Ok(None);
+                };
+                // v1 did not distinguish new from attach. Never infer a different
+                // target. Pin the first compatible replay without replacing ownership.
+                if !configured && stored == legacy
+                    && target.as_deref().is_none_or(|raw| SessionId::parse(raw) == Some(id))
+                {
+                    axo_store::record_create_replay(db, &principal, &key, id, &fp)?;
+                    return Ok(Some((id, fp)));
+                }
+                Ok(Some((id, stored)))
+            })
             .await
             .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?
     };
-    if let Some(owner_row) = existing {
-        let Some(existing_fp) = &owner_row.fingerprint else {
-            return Err(ManagedError::new(
-                ErrorCode::Internal,
-                "stored agent owner row missing fingerprint",
-            ));
-        };
-        return match resolve_idempotency(existing_fp, &fingerprint) {
+    if let Some((session_id, stored)) = existing {
+        return match resolve_idempotency(&stored, &fingerprint) {
             IdempotencyResolution::Replay => {
-                let agent = find_agent(core, owner_row.session_id).await?;
+                let agent = find_visible_agent(core, principal, session_id).await?;
                 Ok(json!({ "agent": agent, "created": false }))
             }
             IdempotencyResolution::Conflict => Err(ManagedError::new(
@@ -771,7 +787,8 @@ pub(crate) async fn create(
     }
 
     let _attachment;
-    let gate;
+    let mut gate;
+    let secondary_key;
     let (record, opened) = if let Some(raw_sid) = params.session_id.as_deref() {
         let target_sid = SessionId::parse(raw_sid).ok_or_else(|| {
             ManagedError::new(
@@ -793,9 +810,10 @@ pub(crate) async fn create(
             .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
         check_visible(principal, owner.as_ref().map(|row| &row.principal))?;
         // The owner row stores only one create key and preserves its principal.
-        if configured
-            && owner.is_some_and(|row| row.idempotency_key.is_some() || &row.principal != principal)
-        {
+        secondary_key = owner.is_some_and(|row| {
+            row.idempotency_key.is_some() || &row.principal != principal
+        });
+        if configured && secondary_key {
             return Err(ManagedError::new(
                 ErrorCode::Unsupported,
                 "use agents_configure for an already managed agent",
@@ -826,6 +844,7 @@ pub(crate) async fn create(
             _ => ManagedError::new(ErrorCode::Internal, e.to_string()),
         })?
     } else {
+        secondary_key = false;
         let id = SessionId::new_v4()
             .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
         _attachment = core.creates.acquire(CreateLock::Attachment(id)).await;
@@ -871,8 +890,8 @@ pub(crate) async fn create(
         .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))
     };
 
-    let record = if configured {
-        match configure_created(core, &record, agent_kind, model, params.thinking_level).await {
+    let record = if let Some(gate) = &mut gate {
+        match configure_created(gate, &record, agent_kind, model, params.thinking_level).await {
             Ok(updated) => updated,
             Err(error) => {
                 cleanup.await?;
@@ -894,6 +913,10 @@ pub(crate) async fn create(
         record
     };
 
+    // Queue release on the writer immediately after persistence. Dropping
+    // the RPC future cannot strand a committed key behind a live gate.
+    let (released, confirmation) = tokio::sync::oneshot::channel();
+    let delivery = gate.as_ref().map(|_| sessions::handle(core, id));
     let owner_result = {
         let principal = principal.clone();
         let key = idem_key.clone();
@@ -901,7 +924,19 @@ pub(crate) async fn create(
         let session_id = record.id;
         core.store
             .call(move |db| {
-                axo_store::record_agent_owner(db, session_id, &principal, Some((&key, &fp)))
+                let handle = delivery.transpose()?;
+                if secondary_key {
+                    axo_store::record_create_replay(db, &principal, &key, session_id, &fp)?;
+                } else {
+                    axo_store::record_agent_owner(db, session_id, &principal, Some((&key, &fp)))?;
+                }
+                if let Some(handle) = handle {
+                    handle.post(move |session| {
+                        session.confirm_configuration();
+                        let _ = released.send(());
+                    });
+                }
+                Ok(())
             })
             .await
     };
@@ -916,10 +951,10 @@ pub(crate) async fn create(
         return Err(ManagedError::new(ErrorCode::Internal, err.to_string()));
     }
 
-    if let Some(gate) = gate {
-        gate.confirmed()
-            .await
-            .map_err(|e| ManagedError::new(ErrorCode::AgentUnavailable, e.to_string()))?;
+    if configured {
+        confirmation.await.map_err(|_| {
+            ManagedError::new(ErrorCode::AgentUnavailable, "session closed during configuration")
+        })?;
     }
     let (agent, _) = session_record_to_agent(&record);
     Ok(json!({ "agent": agent, "created": true }))
