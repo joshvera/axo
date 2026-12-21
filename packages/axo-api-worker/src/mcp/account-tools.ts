@@ -856,7 +856,6 @@ async function handleAccountToolCall(
           callHostMcp(accountId, hostId, clientId, access, frame, deadlineMs, ctx),
         findHostByRef: (ref) => findHostByRef(hosts, ref),
         parseWorkspaceTarget: (ws) => parseWorkspaceTarget(ws, hosts),
-        pickDefaultHost: () => pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx),
         encodeFleetId,
         decodeFleetId,
       },
@@ -2081,10 +2080,9 @@ async function pickDefaultManagedAgentsHost(
   clientId: string,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
-  harness?: unknown,
+  harness: unknown,
 ): Promise<ResolvedHost | null> {
   const available = await discoverManagedHosts(accountId, clientId, "owned", hosts, ctx);
-  if (harness === undefined) return available[0]?.host ?? null;
   const match = available.find(({ catalog }) => catalog?.some(entry => entry.id === harness));
   if (match) return match.host;
   if (typeof harness !== "string" || !LEGACY_HARNESSES.has(harness)) return null;

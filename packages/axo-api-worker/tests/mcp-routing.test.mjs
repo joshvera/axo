@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { EXTENSION_ID, ExtensionSettingsSchema } from "../../../mcp/managed-agents/schema/draft/schema.ts";
+import { cloudMcpCall } from "../src/cloud-agent/mcp.ts";
+import { cloudRuntimeFixture } from "./cloud-runtime-fixture.ts";
 import { newSessionToken, formatSessionToken } from "../src/auth/session.ts";
 import { callAccountTool, serveAccountManagedAgentsMcp, serveHostManagedAgentsMcp } from "../src/mcp/account-tools.ts";
 
@@ -12,6 +14,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
     { label: "alpha", hostKind: cloud ? "cloud" : "mac", hostId: "00000000-0000-4000-8000-000000000003" },
     { label: "beta", hostId: "00000000-0000-4000-8000-000000000004" },
   ];
+  const cloudRuntime = cloud ? cloudRuntimeFixture().runtime : undefined;
   const creates = [];
   const manager = {
     verifySession: async () => ({ digest: "test" }),
@@ -25,6 +28,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
       assert.ok(host);
       const catalog = host.label === "alpha" ? alpha : beta;
       return { async presence() { return { online: catalog !== "offline" }; }, async mcpCall({ frame }) {
+        if (host.hostKind === "cloud") return cloudMcpCall(cloudRuntime, frame);
         const first = host.label === "alpha";
         if (frame.method === "server/discover" || frame.method === "initialize") {
           if (catalog === "failed") return { error: { code: -32005, message: "Unavailable" } };
@@ -41,6 +45,9 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
             [first ? "extensions" : "experimental"]: { [EXTENSION_ID]: extension },
           };
           return { result: { response: { result: { capabilities } } } };
+        }
+        if (frame.params.name === "sessions_create") {
+          return { result: { response: { result: { structuredContent: { created: true, session: { id: "log" } } } } } };
         }
         if (frame.params.name === "agents_create") creates.push([host.label, frame.params.arguments.harness]);
         if (rejectCreate) return { error: { code: -32005, message: "Lost response" } };
@@ -78,7 +85,9 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
     return managed;
   };
   const discover = async (method, host) => (await settings(method, host))?.harnesses;
-  return { creates, create, discover, settings };
+  const createSession = () => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
+    name: "sessions_create", args: { idempotencyKey: "create-log" }, env: {}, exports, ctx: { exports } });
+  return { creates, create, createSession, discover, settings };
 }
 
 test("automatic creation selects a host advertising the requested or inherited harness", async () => {
@@ -178,7 +187,13 @@ test("per-host discovery reports no offline harnesses and the cloud host’s act
   const cloud = fleet({ cloud: true });
   for (const method of ["initialize", "server/discover"]) {
     assert.equal(await offline.discover(method, "alpha"), undefined);
-    assert.deepEqual(await cloud.discover(method, "alpha"), [{ id: "pi", deliveries: ["turn"] }]);
+    const managed = await cloud.settings(method, "alpha");
+    assert.equal(managed.isolation, "none");
+    assert.deepEqual(managed.delete, ["archive"]);
+    assert.deepEqual(managed.history, ["messages", "tools"]);
+    assert.deepEqual(managed.harnesses, [
+      { id: "pi", deliveries: ["turn", "steer", "followUp", "interrupt"], instructions: true },
+    ]);
   }
 });
 
@@ -190,11 +205,33 @@ test("fleet keeps the selected host’s deliveries and model limits for duplicat
   assert.deepEqual(creates, [["alpha", "agy"]]);
 });
 
-test("a cloud-first fleet only promises isolation and deletion common to both hosts", async () => {
-  const { settings } = fleet({ cloud: true });
+test("a fleet only promises isolation and deletion common to both hosts", async () => {
+  const { settings } = fleet();
   for (const method of ["initialize", "server/discover"]) {
     const managed = await settings(method);
     assert.equal(managed.isolation, "none");
     assert.deepEqual(managed.delete, ["archive"]);
   }
+});
+
+test("an online host without installed agents can store a log but cannot run an agent", async () => {
+  const { createSession, create, creates } = fleet({ alpha: "offline", beta: "no-installed" });
+  const log = await createSession();
+  assert.equal(log.structuredContent.session?.id, "beta:log", JSON.stringify(log));
+  const agent = await create({ harness: "pi" });
+  assert.equal(agent.structuredContent.error.code, "agentUnavailable");
+  assert.deepEqual(creates, []);
+});
+
+test("log-only creation fails when every host is offline", async () => {
+  const { createSession } = fleet({ alpha: "offline", beta: "offline" });
+  assert.equal((await createSession()).isError, true);
+});
+
+test("a cloud-only fleet advertises and routes its installed Pi harness", async () => {
+  const { discover, create } = fleet({ cloud: true, beta: "offline" });
+  const harnesses = await discover("server/discover");
+  assert.deepEqual(harnesses.map(harness => harness.id), ["pi"]);
+  const result = await create({ harness: "pi" });
+  assert.match(result.structuredContent.agent.id, /^alpha:/);
 });

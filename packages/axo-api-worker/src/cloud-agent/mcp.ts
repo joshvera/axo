@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { uuid, thinkingLevelSchema } from "@axo/protocol";
+import { EXTENSION_ID, type ExtensionSettings } from "../../../../mcp/managed-agents/schema/draft/schema";
 import { CloudAgentError, type CloudAgentRuntime } from "./runtime";
 import { textContent } from "./transcript";
 import { readCloudHistory } from "./history";
@@ -23,7 +24,13 @@ export async function cloudMcpCall(runtime: CloudAgentRuntime, frame: unknown,
   const call = parsed.data;
   const reply = (result: unknown): HostCommandOutcome => ({ result: { response: { jsonrpc: "2.0", id: call.id ?? null, result } } });
   if (call.method === "server/discover" || call.method === "initialize") {
-    const capabilities = { extensions: { "dev.leostera.mcp/managed-agents": { version: "2026-12-10", harnesses: [{ id: "pi", deliveries: ["turn", "steer", "followUp", "interrupt"], instructions: true }] } } };
+    const managed: ExtensionSettings = {
+      harnesses: [{ id: "pi", deliveries: ["turn", "steer", "followUp", "interrupt"], instructions: true }],
+      isolation: "none",
+      delete: ["archive"],
+      history: ["messages", "tools"],
+    };
+    const capabilities = { extensions: { [EXTENSION_ID]: { version: "2026-12-10", ...managed } } };
     return reply({ protocolVersion: "2025-06-18", serverInfo: { name: "axo-cloud", version: "1" }, capabilities });
   }
   if (call.method === "tasks/list") return reply({ tasks: [] });

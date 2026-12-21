@@ -78,7 +78,6 @@ export type SessionsFleetBridge = {
     hostQuery: string | null;
     workspace: string | undefined;
   };
-  readonly pickDefaultHost: () => Promise<FleetHost | null>;
   readonly encodeFleetId: (hostName: string, rawId: string) => string;
   readonly decodeFleetId: (fleetId: string) => { hostName: string; rawId: string } | null;
 };
@@ -432,7 +431,8 @@ async function handleFleetSessionsCreate(
       );
     }
   } else {
-    target = await bridge.pickDefaultHost();
+    // A durable log needs an online host, even if it has no installed harnesses.
+    target = bridge.hosts.find(host => host.online) ?? null;
     if (!target) {
       return sessionErrorResult(
         "internal",

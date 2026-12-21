@@ -83,3 +83,23 @@ test("cloud history returns normalized latest items and reverse cursors, not raw
   const older = await call(f, "agents_history", { agentId: session.sessionId, cursor: latest.nextCursor, limit: 1 });
   assert.equal(older.items[0].text, "First answer");
 });
+
+test("cloud agents reject erase and retain readable message and tool history after archive", async () => {
+  const f = cloudRuntimeFixture();
+  const { sessionId: agentId } = await f.runtime.create();
+  await f.runtime.transcripts.append(agentId, [
+    { type: "message", message: { role: "user", content: "Check status", timestamp: Date.now() } },
+    { type: "message", message: { role: "toolResult", toolCallId: "check", toolName: "status",
+      content: [{ type: "text", text: "Ready" }], timestamp: Date.now() } },
+  ]);
+  const erase = await cloudMcpCall(f.runtime, { jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "agents_delete", arguments: { agentId, mode: "erase" } } });
+  assert.partialDeepStrictEqual(erase, { result: { response: { result: { isError: true } } } });
+  assert.equal(f.runtime.agent(agentId).status, "idle");
+  await call(f, "agents_delete", { agentId, mode: "archive" });
+  assert.equal(f.runtime.agent(agentId).status, "archived");
+  const messages = AgentsHistoryOutputSchema.parse(await call(f, "agents_history", { agentId, format: "messages" }));
+  assert.ok(messages.items.some(item => item.kind === "user" && item.text === "Check status"));
+  const tools = AgentsHistoryOutputSchema.parse(await call(f, "agents_history", { agentId, format: "tools" }));
+  assert.ok(tools.items.some(item => item.kind === "tool_result" && item.tool?.output === "Ready"));
+});
