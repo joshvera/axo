@@ -40,7 +40,7 @@ async function rpc<T>(h: Harness, headers: Record<string, string>, route: Route,
   assert.ok(reply.result, `${method}: ${JSON.stringify(reply.error)}`);
   return reply.result;
 }
-async function expectSessionDiscovery(h: Harness, headers: Record<string, string>, route: Route): Promise<void> {
+async function expectSessionDiscovery(h: Harness, headers: Record<string, string>, route: Route, offlineHost = false): Promise<void> {
   const { tools } = await rpc<{ tools: Array<{ name: string; inputSchema: Schema }> }>(h, headers, route, "tools/list");
   const sessionTools = tools.filter(tool => tool.name === "agents_sessions");
   assert.equal(sessionTools.length, 1, "session discovery remains advertised without a physical daemon");
@@ -48,7 +48,11 @@ async function expectSessionDiscovery(h: Harness, headers: Record<string, string
   assert.equal(sessionTools[0]!.inputSchema.additionalProperties, false);
   for (const method of ["initialize", "server/discover"]) {
     const result = await rpc<{ capabilities: { extensions: Record<string, { sessions?: boolean }> } }>(h, headers, route, method);
-    assert.equal(result.capabilities.extensions[EXTENSION_ID]?.sessions, true, `${method} advertises bridge-backed session discovery`);
+    if (offlineHost) {
+      assert.equal(result.capabilities.extensions[EXTENSION_ID], undefined, "offline hosts cannot advertise an installed harness");
+    } else {
+      assert.equal(result.capabilities.extensions[EXTENSION_ID]?.sessions, true, `${method} advertises bridge-backed session discovery`);
+    }
   }
 }
 async function callTool(h: Harness, headers: Record<string, string>, route: Route, name: string, args: Record<string, unknown> = {}): Promise<ToolResult> {
@@ -497,8 +501,8 @@ for (const route of routes) {
     f.daemon.close(); await f.daemon.closed; await waitForOffline(watching.client, f.host.hostId);
     const before = f.fake.calls.length;
     const discoveries = f.fake.discoveries;
-    await expectSessionDiscovery(f.h, f.owner.headers, route);
-    await expectSessionDiscovery(f.h, a, route);
+    await expectSessionDiscovery(f.h, f.owner.headers, route, route.name === "per-host");
+    await expectSessionDiscovery(f.h, a, route, route.name === "per-host");
     assert.equal(f.fake.discoveries, discoveries, "offline schema discovery is local, not forwarded");
     const offline = pageOf(await f.callAs(a, "agents_sessions", { agentId: root.id }));
     assert.deepEqual(offline.sessions.map(link => link.id), ownPage.sessions.map(link => link.id));

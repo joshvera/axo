@@ -1,5 +1,5 @@
 /**
- * `curl -fsSL https://axo.leostera.dev/install | sh` selects an immutable Mac archive from latest.json,
+ * `curl -fsSL https://axo.joshvera.dev/install | sh` selects an immutable Mac archive from latest.json,
  * starts it, and, given `?code=ABCD-EFGH`, hands the pairing code to the app.
  *
  * The download is the signed bundle `bazel run //:publish` uploads. curl leaves no quarantine
@@ -16,7 +16,7 @@ export const MAC_APP_KEY = "mac/Axo.app.zip";
 export const MAC_APP_MANIFEST_KEY = "mac/Axo.app.json";
 
 /** The team that signs Axo.app and its axod helper; the script refuses any other signature. */
-const SIGNING_TEAM = "RGH6S9S55G";
+const SIGNING_TEAM = "DHL68WWM97";
 
 /** A pairing code, as `HostPairingCode` parses it: two groups of four from an unambiguous alphabet. */
 const PAIRING_CODE = /^[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}$/;
