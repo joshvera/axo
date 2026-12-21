@@ -1373,18 +1373,22 @@ async function handleFleetAgentsCreate(
   delete forwardedArgs.effort;
   delete forwardedArgs.thinkingLevel;
 
-  // New daemons fingerprint and confirm both settings during create. Never retry a failed
-  // native create through the legacy path, which would discard the conflict check.
-  let nativeSettings = false;
-  if (settings && !cloud && target.online) {
-    const properties = await hostCreateProperties(accountId, target.hostId, clientId, access, rpcId, ctx);
-    if (!properties) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
-      "Could not verify host creation capabilities. No agent was created.", "safe"));
-    nativeSettings = Object.hasOwn(properties, "model") && Object.hasOwn(properties, "thinkingLevel");
-    if (nativeSettings) {
-      if (settings.model) forwardedArgs.model = `${settings.model.provider}/${settings.model.id}`;
-      if (settings.thinkingLevel) forwardedArgs.thinkingLevel = settings.thinkingLevel;
+  // A second settings command cannot be reconciled with a replay of the host create key.
+  // Cloud fingerprints its own model string, but does not accept a thinking level.
+  if (settings && target.online) {
+    if (cloud && settings.thinkingLevel) return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported",
+      "Axo Cloud cannot confirm effort during creation. No agent was created.", "never"));
+    if (!cloud) {
+      const properties = await hostCreateProperties(accountId, target.hostId, clientId, access, rpcId, ctx);
+      if (!properties) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+        "Could not verify host creation capabilities. No agent was created.", "safe"));
+      if (!Object.hasOwn(properties, "model") || !Object.hasOwn(properties, "thinkingLevel")) {
+        return jsonRpcResult(rpcId, managedAgentsErrorResult("unsupported",
+          "Update this daemon to support model and effort at creation. No agent was created.", "never"));
+      }
     }
+    if (settings.model) forwardedArgs.model = `${settings.model.provider}/${settings.model.id}`;
+    if (settings.thinkingLevel) forwardedArgs.thinkingLevel = settings.thinkingLevel;
   }
   if (forwardedSessionId !== undefined) {
     forwardedArgs.sessionId = forwardedSessionId;
@@ -1444,17 +1448,7 @@ async function handleFleetAgentsCreate(
       }
     }
 
-    // Replays may already have a different model. Only configure fresh sessions.
-    let modelError = false;
     if (settings && typeof sc.created !== "boolean") throw new Error("Missing creation status");
-    if (settings && !nativeSettings && sc.created === true) {
-      const stub = ctx.exports.AxoHostDO.getByName(hostDOName(accountId, target.hostId)) as unknown as McpHostStub;
-      const saved = await stub.command("axo.remote.session.model.set", {
-        target: { hostId: target.hostId, hostGeneration: target.hostGeneration }, sessionId: rawSessionId,
-        ...settings,
-      }).catch(() => null);
-      modelError = !saved || "error" in saved || !isRecord(saved.result) || saved.result.saved !== true;
-    }
 
     if (targetProjectId) {
       const filed = await fileCreatedSessionInProject(projectsCtx, targetProjectId, {
@@ -1466,8 +1460,6 @@ async function handleFleetAgentsCreate(
         : { ...enriched, projectId: targetProjectId, projectFiled: false, projectError: filed.error };
     }
 
-    if (modelError) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
-      `Created ${fleetId} but could not confirm model or effort. Check this session before sending a prompt.`, "never"));
     return jsonRpcResult(rpcId, {
       ...result,
       content: [{ type: "text", text: JSON.stringify(enriched) }],

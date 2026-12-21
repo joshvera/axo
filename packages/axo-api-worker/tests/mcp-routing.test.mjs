@@ -9,7 +9,7 @@ import { callAccountTool, serveAccountManagedAgentsMcp, serveHostManagedAgentsMc
 const accountId = "00000000-0000-4000-8000-000000000001";
 const projectId = "00000000-0000-4000-8000-000000000002";
 
-function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true, native = false, sessionModel = { agent: "agy" }, createResult } = {}) {
+function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = false, saved = true, native = true, sessionModel = { agent: "agy" }, createResult } = {}) {
   const hosts = [
     { label: "alpha", hostKind: cloud ? "cloud" : "mac", hostId: "00000000-0000-4000-8000-000000000003" },
     { label: "beta", hostId: "00000000-0000-4000-8000-000000000004" },
@@ -104,7 +104,7 @@ function fleet({ alpha = ["pi"], beta = ["agy"], rejectCreate = false, cloud = f
   const discover = async (method, host) => (await settings(method, host))?.harnesses;
   const createSession = () => callAccountTool({ accountId, clientId: "test-client", sessionDigest: "test",
     name: "sessions_create", args: { idempotencyKey: "create-log" }, env: {}, exports, ctx: { exports } });
-  return { rpc, requests, writes, creates, create, createSession, discover, settings };
+  return { cloudRuntime, rpc, requests, writes, creates, create, createSession, discover, settings };
 }
 
 test("automatic creation selects a host advertising the requested or inherited harness", async () => {
@@ -262,14 +262,12 @@ test("new workers route by Codex default and confirm settings without a project"
     [{ harness: "codex", effort: "low" }, "gpt-6.3-astra", "low"],
     [{ model: "codex/custom", thinkingLevel: "high" }, "custom", "high"],
   ]) {
-    const { create, creates, writes } = fleet({ beta: ["codex"] });
+    const { create, creates, requests, writes } = fleet({ beta: ["codex"] });
     const result = await create(args);
     assert.deepEqual(creates, [["beta", "codex"]]);
     assert.ok(!result.isError, JSON.stringify(result));
-    assert.deepEqual(writes, [["axo.remote.session.model.set", {
-      target: { hostId: "00000000-0000-4000-8000-000000000004", hostGeneration: undefined },
-      sessionId: "child", model: { provider: "codex", id }, thinkingLevel,
-    }]]);
+    assert.deepEqual(requests, [{ idempotencyKey: "create-child", harness: "codex", model: `codex/${id}`, thinkingLevel }]);
+    assert.deepEqual(writes, []);
   }
 });
 
@@ -282,23 +280,25 @@ test("reject invalid settings before allocating a worker", async () => {
   }
 });
 
-test("per-host creation stays pinned and fails clearly if settings are unconfirmed", async () => {
-  const { rpc, creates, writes } = fleet({ alpha: ["codex"], beta: ["codex"], saved: false });
-  const result = await rpc("tools/call", "beta", {
-    name: "agents_create", arguments: { idempotencyKey: "pinned-create", effort: "high" },
+for (const cloud of [false, true]) {
+  test(`${cloud ? "cloud" : "legacy"} creation rejects unsupported settings before allocation, even on retry`, async () => {
+    const { create, creates, writes, cloudRuntime } = fleet({ native: false, cloud, saved: false });
+    for (const effort of ["low", "low", "high"]) {
+      const result = await create({ harness: "pi", effort });
+      assert.equal(result.structuredContent.error?.code, "unsupported", JSON.stringify(result));
+    }
+    assert.deepEqual(creates, []);
+    assert.deepEqual(writes, []);
+    assert.equal(cloudRuntime?.creation("create-child"), undefined);
   });
-  assert.deepEqual(creates, [["beta", "codex"]]);
-  assert.equal(writes[0][1].thinkingLevel, "high");
-  assert.equal(result.isError, true);
-  assert.match(result.structuredContent.error.message, /beta:child.*before sending a prompt/);
-});
+}
 
 test("a Pi override applies only caller settings, including a model ID containing slashes", async () => {
-  const { create, writes } = fleet();
+  const { create, requests, writes } = fleet();
   const result = await create({ harness: "pi", model: "local/team/custom" });
   assert.ok(!result.isError);
-  assert.deepEqual(writes[0][1].model, { provider: "local", id: "team/custom" });
-  assert.equal(writes[0][1].thinkingLevel, undefined);
+  assert.deepEqual(requests, [{ idempotencyKey: "create-child", harness: "pi", model: "local/team/custom" }]);
+  assert.deepEqual(writes, []);
 });
 
 test("pinned AGY creation sends Helium and medium to native create exactly once", async () => {
