@@ -45,13 +45,13 @@ function failure(reply: Reply): string {
 
 /** The Apps page's Sign in button for Gmail: a sign-in link from the account's API. */
 async function signInLink(h: Harness, session: AccountSession, app = "apps.gmail"): Promise<string> {
-  const response = await fetch(new URL(`api/v1/account/apps/${app}/sign-in`, h.url), { method: "POST", headers: { ...session.headers, Origin: "https://axo.leostera.dev" } });
+  const response = await fetch(new URL(`api/v1/account/apps/${app}/sign-in`, h.url), { method: "POST", headers: { ...session.headers, Origin: "https://axo.joshvera.dev" } });
   assert.equal(response.status, 200, await response.clone().text());
   return ((await response.json()) as { signInUrl: string }).signInUrl;
 }
 
 async function signInThroughBrowser(h: Harness, google: FakeGoogle, session: AccountSession, signInUrl: string): Promise<URL> {
-  const start = await fetch(new URL(signInUrl.replace("https://axo.leostera.dev/", ""), h.url), { headers: { Cookie: session.headers.Cookie! }, redirect: "manual" });
+  const start = await fetch(new URL(signInUrl.replace("https://axo.joshvera.dev/", ""), h.url), { headers: { Cookie: session.headers.Cookie! }, redirect: "manual" });
   assert.equal(start.status, 302, await start.text());
   const flowCookie = cookiePair(start, "__Host-axo_connection");
   assert.ok(flowCookie);
@@ -75,7 +75,7 @@ test("Gmail is listed needing sign-in; a call before it hands the agent a sign-i
     "list_filters", "create_filter", "delete_filter", "get_vacation", "set_vacation", "list_send_as", "request"];
   const gmail = listed.apps.find((c) => c.kind === "app");
   assert.deepEqual({ ...gmail, description: undefined, permissions: undefined }, {
-    kind: "app", name: "apps.gmail", title: "Gmail", description: undefined, provider: "Google", category: "communication", permissions: undefined, signIn: { kind: "oauth", client: { provider: "google", ready: true, consoleUrl: "https://console.cloud.google.com/apis/credentials", redirectUri: "https://axo.leostera.dev/api/v1/connections/oauth/callback" } }, state: "needsSignIn", accounts: [], tools: gmailTools, lastError: null,
+    kind: "app", name: "apps.gmail", title: "Gmail", description: undefined, provider: "Google", category: "communication", permissions: undefined, signIn: { kind: "oauth", client: { provider: "google", ready: true, consoleUrl: "https://console.cloud.google.com/apis/credentials", redirectUri: "https://axo.joshvera.dev/api/v1/connections/oauth/callback" } }, state: "needsSignIn", accounts: [], tools: gmailTools, lastError: null,
   });
   assert.ok(gmail?.kind === "app" && gmail.description && gmail.permissions.length >= 3, "an app says what it is for and what it may do");
   const tools = result(await call("axo.apps.search", { code: `async () => codemode.tools().filter((t) => t.service === "apps.gmail").map((t) => [t.call, t.inputSchema.required])` })).result;
@@ -135,7 +135,7 @@ test("Gmail saves an attachment and a whole message as assets, which a script re
   assert.deepEqual(saved.pdf, {
     type: "file",
     attachment: { asset: `sha256:${hash}`, name: "notes.pdf", mimeType: "application/pdf", size: 1_500_000 },
-    url: `https://axo.leostera.dev/api/v1/account/assets/${hash}`,
+    url: `https://axo.joshvera.dev/api/v1/account/assets/${hash}`,
   });
   assert.deepEqual(saved.again, saved.pdf, "the same bytes are one asset");
   assert.deepEqual(Buffer.from(saved.head.data, "base64"), Buffer.from(google.attachment.subarray(0, 16)));
@@ -369,7 +369,7 @@ test("a grant stored when Gmail held one account carries over as that account", 
 /** Signs ada@example.com in to one Workspace app, through the browser. */
 async function workspace(t: { after(fn: () => unknown): void }, app: string) {
   const f = await fixture(t);
-  const start = await fetch(new URL((await signInLink(f.h, f.session, app)).replace("https://axo.leostera.dev/", ""), f.h.url), { headers: { Cookie: f.session.headers.Cookie! }, redirect: "manual" });
+  const start = await fetch(new URL((await signInLink(f.h, f.session, app)).replace("https://axo.joshvera.dev/", ""), f.h.url), { headers: { Cookie: f.session.headers.Cookie! }, redirect: "manual" });
   const asked = new URL(start.headers.get("location")!).searchParams.get("scope");
   const landed = await signInThroughBrowser(f.h, f.google, f.session, await signInLink(f.h, f.session, app));
   assert.equal(landed.searchParams.get("signedIn"), app, landed.toString());
@@ -386,7 +386,7 @@ test("every Workspace app is listed, signs in with full access to its own servic
   ]);
   const scopes: Record<string, string> = {};
   for (const app of ["apps.gmail", "apps.calendar", "apps.drive", "apps.docs", "apps.sheets", "apps.slides", "apps.contacts", "apps.tasks", "apps.meet", "apps.cloud"]) {
-    const start = await fetch(new URL((await signInLink(h, session, app)).replace("https://axo.leostera.dev/", ""), h.url), { headers: { Cookie: session.headers.Cookie! }, redirect: "manual" });
+    const start = await fetch(new URL((await signInLink(h, session, app)).replace("https://axo.joshvera.dev/", ""), h.url), { headers: { Cookie: session.headers.Cookie! }, redirect: "manual" });
     scopes[app] = new URL(start.headers.get("location")!).searchParams.get("scope")!;
   }
   const g = (...s: string[]) => ["openid", "email", ...s.map((x) => x.startsWith("https:") ? x : `https://www.googleapis.com/auth/${x}`)].join(" ");
@@ -683,7 +683,7 @@ test("a call logged while the chain is cut past 30 days still verifies from the 
 test("an app's OAuth client is set on its page through the client route, kept by the account, and never returned", async (t) => {
   const { h, session, call } = await fixture(t);
   const post = (body: unknown) => fetch(new URL("api/v1/account/apps/apps.github/client", h.url), {
-    method: "POST", headers: { ...session.headers, Origin: "https://axo.leostera.dev", "Content-Type": "application/json" }, body: JSON.stringify(body),
+    method: "POST", headers: { ...session.headers, Origin: "https://axo.joshvera.dev", "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   const github = async () => appsResults["axo.apps.list"].parse(result(await call("axo.apps.list"))).apps.find((c) => c.name === "apps.github");
   const before = await github();
@@ -691,12 +691,12 @@ test("an app's OAuth client is set on its page through the client route, kept by
   assert.equal((await post({ clientId: "Ov23li" })).status, 503, "an app's client needs its secret");
   const set = await post({ clientId: "Ov23liClient", clientSecret: "gh-secret-value" });
   assert.equal(set.status, 200, await set.clone().text());
-  assert.deepEqual(await set.json(), { signInUrl: "https://axo.leostera.dev/app/settings/apps/github" });
+  assert.deepEqual(await set.json(), { signInUrl: "https://axo.joshvera.dev/app/settings/apps/github" });
   const after = await github();
   assert.ok(after?.kind === "app" && after.signIn.kind === "oauth" && after.signIn.client?.ready === true);
   const page = await (await fetch(new URL("api/v1/account/apps", h.url), { headers: session.headers })).text();
   assert.equal(page.includes("gh-secret-value"), false);
-  const link = await fetch(new URL("api/v1/account/apps/apps.github/sign-in", h.url), { method: "POST", headers: { ...session.headers, Origin: "https://axo.leostera.dev" } });
+  const link = await fetch(new URL("api/v1/account/apps/apps.github/sign-in", h.url), { method: "POST", headers: { ...session.headers, Origin: "https://axo.joshvera.dev" } });
   assert.match(((await link.json()) as { signInUrl: string }).signInUrl, /\/api\/v1\/connections\/oauth\/start\?flow=/, "GitHub can be signed in to now");
 });
 
@@ -707,7 +707,7 @@ test("a token app's account is added, and ChatGPT signed in with a code, through
   t.after(() => h.close());
   const session = await signIn(h);
   const post = (path: string, body?: unknown) => fetch(new URL(`api/v1/account/apps/${path}`, h.url), {
-    method: "POST", headers: { ...session.headers, Origin: "https://axo.leostera.dev", "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+    method: "POST", headers: { ...session.headers, Origin: "https://axo.joshvera.dev", "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
   });
   const refused = await post("apps.hetzner/token", { account: "personal", fields: { token: "hz-wrong" } });
   assert.equal(refused.status, 400);
@@ -743,7 +743,7 @@ test("WhatsApp links through the app's page route, from a device of its own that
   t.after(() => h.close());
   const session = await signIn(h);
   const post = (path: string, body?: unknown) => fetch(new URL(`api/v1/account/apps/${path}`, h.url), {
-    method: "POST", headers: { ...session.headers, Origin: "https://axo.leostera.dev", "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
+    method: "POST", headers: { ...session.headers, Origin: "https://axo.joshvera.dev", "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
   });
   const bad = await post("apps.whatsapp/link", { step: "code", phone: "not a number" });
   assert.equal(bad.status, 400, await bad.clone().text());

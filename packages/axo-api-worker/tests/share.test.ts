@@ -50,7 +50,7 @@ test("a registered host publishes a shared conversation into the public bucket",
   const reply = await daemon.call(SHARE_PUBLISH_METHOD, { hostId, hostGeneration, snapshot });
   assert.ok("result" in reply, JSON.stringify(reply));
   const { shareId, url } = sharePublishResultSchema.parse(reply.result);
-  assert.equal(url, `https://axo.leostera.dev/s/${shareId}/fix-the-flaky-test`);
+  assert.equal(url, `https://axo.joshvera.dev/s/${shareId}/fix-the-flaky-test`);
 
   const bucket = await h.mf.getR2Bucket("PUBLIC_SESSIONS") as unknown as R2Bucket;
   const stored = await bucket.get(`shares/${shareId}.json`);

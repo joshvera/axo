@@ -64,7 +64,7 @@ export class FakeMcp {
       });
     if (url.pathname === "/register" && request.method === "POST") {
       const body = (await request.json()) as { redirect_uris: string[] };
-      assert(body.redirect_uris.length === 1 && body.redirect_uris[0] === "https://axo.leostera.dev/api/v1/connections/oauth/callback", "one fixed callback");
+      assert(body.redirect_uris.length === 1 && body.redirect_uris[0] === "https://axo.joshvera.dev/api/v1/connections/oauth/callback", "one fixed callback");
       const clientId = `client-${randomBytes(6).toString("hex")}`;
       this.clients.add(clientId);
       // The registered metadata comes back with the client, as RFC 7591 3.2.1 says.

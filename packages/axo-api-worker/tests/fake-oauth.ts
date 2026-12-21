@@ -21,7 +21,7 @@ export type TokenResult =
   | { ok: true; accessToken: string; refreshToken: string; expiresIn: number; scope: string; person: string }
   | { ok: false; status: number; error: string };
 
-const CALLBACK = "https://axo.leostera.dev/api/v1/connections/oauth/callback";
+const CALLBACK = "https://axo.joshvera.dev/api/v1/connections/oauth/callback";
 
 export class FakeOAuth {
   readonly clientId = `client-${randomBytes(4).toString("hex")}`;

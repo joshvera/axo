@@ -103,7 +103,7 @@ test("an isolated axod pairs with an account, then the account drives it through
     const shared = (await localCall(socketPath, "axo.session.share", { snapshot })) as { shareId: string; url: string };
     assert.deepEqual(await lookup(), shared);
     assert.deepEqual(await localCall(socketPath, "axo.session.share", { snapshot }), shared);
-    assert.equal(shared.url, `https://axo.leostera.dev/s/${shared.shareId}/relay-share`);
+    assert.equal(shared.url, `https://axo.joshvera.dev/s/${shared.shareId}/relay-share`);
     const bucket = await api.mf.getR2Bucket("PUBLIC_SESSIONS") as unknown as R2Bucket;
     const stored = await bucket.get(`shares/${shared.shareId}.json`);
     assert.deepEqual(JSON.parse(await stored!.text()), snapshot);

@@ -34,7 +34,7 @@ function result(reply: Reply): any {
 
 /** What a browser signed in as `session` does with a sign-in link: returns the provider's redirect back. */
 async function signInThroughBrowser(h: Harness, server: FakeMcp, session: AccountSession, signInUrl: string) {
-  const start = await fetch(new URL(signInUrl.replace("https://axo.leostera.dev/", ""), h.url), { headers: { Cookie: session.headers.Cookie! }, redirect: "manual" });
+  const start = await fetch(new URL(signInUrl.replace("https://axo.joshvera.dev/", ""), h.url), { headers: { Cookie: session.headers.Cookie! }, redirect: "manual" });
   assert.equal(start.status, 302, await start.text());
   const flowCookie = cookiePair(start, "__Host-axo_connection");
   assert.ok(flowCookie);
@@ -86,7 +86,7 @@ test("an agent adds a server that needs sign-in, the person signs in, and a scri
 test("a sign-in link starts only in a browser signed in to the same account, and each start needs its own flow cookie", async (t) => {
   const { server, h, session, call } = await fixture(t);
   const added = result(await call("axo.apps.add", { name: "linear", url: server.url }));
-  const path = added.signInUrl.replace("https://axo.leostera.dev/", "");
+  const path = added.signInUrl.replace("https://axo.joshvera.dev/", "");
 
   // Not signed in to Axo: nothing happens.
   const anonymous = await fetch(new URL(path, h.url), { redirect: "manual" });

@@ -66,7 +66,7 @@ test("an OAuth app is listed before its provider's client is set up, with where 
   const listed = () => accountAppSchema.parse(apps.list().find((c) => c.name === "apps.github"));
   const before = listed();
   assert.deepEqual(before.kind === "app" && before.signIn, { kind: "oauth", client: {
-    provider: "github", ready: false, consoleUrl: "https://github.com/settings/developers", redirectUri: "https://axo.leostera.dev/api/v1/connections/oauth/callback",
+    provider: "github", ready: false, consoleUrl: "https://github.com/settings/developers", redirectUri: "https://axo.joshvera.dev/api/v1/connections/oauth/callback",
   } });
   assert.ok(!apps.tools().some((t) => t.service === "apps.github"), "no tools until it can be used");
   assert.match(await refused(apps.call("github", "get_me", { account: "ada" })), /^GitHub is not set up yet: the person enters GitHub's OAuth client at https:\/\/axo\.leostera\.dev\/app\/settings\/apps\/github$/);
