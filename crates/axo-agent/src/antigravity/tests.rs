@@ -613,3 +613,99 @@ async fn stop_rejects_stale_and_unmapped_records_and_only_accepts_current_comman
         "entry-targeted stops need transcript mapping"
     );
 }
+
+#[tokio::test]
+async fn receipt_timeout_after_prompt_bytes_forces_drain_and_blocks_retry() {
+    let (home, commands, mut events, task) = Fixture::start(
+        r#"
+send(id=new["id"],result=dict(sessionId="s"))
+first=sys.stdin.read(1)
+open("started","w").close()
+with open("release","rb") as gate: gate.read(1)
+p=json.loads(first+sys.stdin.readline())
+command=read()
+if command["method"]=="session/cancel":
+    send(id=p["id"],result=dict(stopReason="cancelled"))
+    close()
+    open("cancelled","w").close()
+"#,
+    )
+    .await;
+    assert!(matches!(
+        timeout(WAIT, events.recv()).await.unwrap(),
+        Some(AgentEvent::Bound { .. })
+    ));
+    let gate = home.0.join("release");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
+        .unwrap();
+    let message = "x".repeat(2 * 1024 * 1024);
+    let result = commands
+        .send_message(&message, None, None, &[], Duration::from_secs(1))
+        .await;
+    assert!(
+        home.0.join("started").exists(),
+        "must have dispatched before timeout"
+    );
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    std::io::Write::write_all(&mut writer, b"x").unwrap();
+    let retry = commands.send_message("retry", None, None, &[], WAIT).await;
+    drop(commands);
+    timeout(WAIT, task).await.unwrap().unwrap();
+    assert!(
+        home.0.join("cancelled").exists() && retry.is_err(),
+        "an indeterminate write must retire this link, got {retry:?}"
+    );
+    let mut failed = false;
+    while let Some(event) = events.recv().await {
+        if let AgentEvent::LinkFailed { reason } = event {
+            failed = reason.contains("indeterminate");
+        }
+    }
+    assert!(failed);
+}
+
+#[tokio::test]
+async fn a_settled_command_id_cannot_be_dispatched_twice() {
+    let (_home, commands, mut events, task) = Fixture::start(
+        r#"
+send(id=new["id"],result=dict(sessionId="s"))
+send(id=prompt("one"),result=dict(stopReason="end_turn"))
+close()
+"#,
+    )
+    .await;
+    let command =
+        axo_protocol::commands::CommandId::try_from(axo_protocol::new_uuid_v4().unwrap()).unwrap();
+    assert_eq!(
+        commands
+            .send_message("one", None, Some(&command), &[], WAIT)
+            .await
+            .unwrap(),
+        Accepted
+    );
+    loop {
+        let event = timeout(WAIT, events.recv()).await.unwrap().unwrap();
+        if matches!(event,AgentEvent::Event{name,..} if name=="agent.settled") {
+            break;
+        }
+    }
+    assert_eq!(
+        commands
+            .send_message("one", None, Some(&command), &[], WAIT)
+            .await
+            .unwrap(),
+        Rejected(RejectReason::Stale)
+    );
+    drop(commands);
+    timeout(WAIT, task).await.unwrap().unwrap();
+}

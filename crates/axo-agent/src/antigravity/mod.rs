@@ -130,13 +130,15 @@ impl Installed {
                     data: event.data,
                 })
             };
-            if bound {
-                drive(&mut connection, &session, requests, &mut publish).await?;
-            }
+            let failure = if bound {
+                drive(&mut connection, &session, requests, &mut publish).await?
+            } else {
+                None
+            };
             if capabilities["sessionCapabilities"]["close"].is_object() {
                 connection.close_session(&session).await?;
             }
-            Ok(())
+            failure.map_or(Ok(()), Err)
         }
         .await;
         let closed = connection.close().await;
@@ -156,15 +158,22 @@ enum Input {
     Frame(Value),
 }
 
+fn indeterminate() -> io::Error {
+    io::Error::other("agy command outcome indeterminate after dispatch; do not retry")
+}
+
+// A failure returned inside Ok still permits orderly session/close after drain.
 async fn drive(
     connection: &mut Connection,
     session: &str,
     mut requests: LinkRequests,
     publish: &mut impl FnMut(Emitted) -> bool,
-) -> io::Result<()> {
+) -> io::Result<Option<io::Error>> {
     use CommandResult::{Accepted, Rejected};
     use RejectReason::{Busy, Idle, Invalid};
     let mut active: Option<Turn> = None;
+    let mut dispatched = std::collections::HashSet::new();
+    let mut failure = None;
     let mut id = 2;
     loop {
         let deadline = active.as_ref().and_then(|t| t.cancelling);
@@ -181,7 +190,7 @@ async fn drive(
         };
         match input {
             Input::Request(None) => break,
-            Input::Request(Some(request)) => {
+            Input::Request(Some(mut request)) => {
                 if request.reply.is_closed() {
                     continue;
                 }
@@ -201,17 +210,30 @@ async fn drive(
                             || !matches!(delivery, None | Some(QueuedDelivery::Turn))
                         {
                             Rejected(Invalid)
+                        } else if command_id
+                            .as_ref()
+                            .is_some_and(|key| dispatched.contains(key))
+                        {
+                            Rejected(RejectReason::Stale)
                         } else if active.is_some() {
                             Rejected(Busy)
                         } else {
                             id += 1;
-                            connection.prompt(id, session, &text).await?;
+                            connection
+                                .prompt(id, session, &text)
+                                .await
+                                .map_err(|_| indeterminate())?;
+                            dispatched.extend(command_id.iter().cloned());
                             active = Some(Turn {
                                 id,
                                 command: command_id,
                                 text: String::new(),
                                 cancelling: None,
                             });
+                            if request.reply.is_closed() {
+                                failure = Some(indeterminate());
+                                break;
+                            }
                             if !publish(events::emit("agent.start", json!({})))
                                 || !events::whole_message(events::user_message(&text))
                                     .into_iter()
@@ -253,9 +275,11 @@ async fn drive(
                     } if provider == NAME && connection.offers("model", &model) => {
                         // Changing model can reset the effort and its allowed values.
                         // A partial or unconfirmed switch must end this link before another turn.
-                        connection
-                            .configure(&mut id, session, &model, &effort)
-                            .await?;
+                        tokio::select! {
+                            biased;
+                            _ = request.reply.closed()=>return Err(indeterminate()),
+                            result=connection.configure(&mut id,session,&model,&effort)=>result?,
+                        }
                         if !publish(events::pi_state(NAME, &model, &effort)) {
                             break;
                         }
@@ -263,7 +287,10 @@ async fn drive(
                     }
                     Action::SetModel { .. } | Action::ResumeTurn => Rejected(Invalid),
                 };
-                let _ = request.reply.send(Ok(result));
+                if request.reply.send(Ok(result)).is_err() && result == Accepted {
+                    failure = Some(indeterminate());
+                    break;
+                }
             }
             Input::Frame(frame) => {
                 if connection.refuse(&frame).await? {
@@ -276,6 +303,7 @@ async fn drive(
         }
     }
 
+    requests.0.close();
     // No further commands can be admitted. Never overlap close with a prompt RPC.
     if let Some(turn) = active {
         let limit = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -294,7 +322,7 @@ async fn drive(
             )
         })??;
     }
-    Ok(())
+    Ok(failure)
 }
 
 fn receive(
