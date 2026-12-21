@@ -1823,7 +1823,14 @@ impl Session {
         self.drain_bound_prompts();
     }
 
-    pub(crate) fn drain_bound_prompts(&mut self) {
+    /// Release and drain in one actor turn so new prompts cannot overtake
+    /// work queued before the attachment.
+    pub(crate) fn confirm_configuration(&mut self) {
+        self.core.creates.clear_configuration_gate(self.id);
+        self.drain_bound_prompts();
+    }
+
+    fn drain_bound_prompts(&mut self) {
         let id = self.id;
         let Some(pi) = &mut self.pi else { return };
         if !pi.connected() {

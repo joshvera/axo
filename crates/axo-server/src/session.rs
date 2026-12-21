@@ -554,6 +554,7 @@ impl Session {
         self.closed.store(true, Ordering::Release);
         self.core.catalog.remove(self.id);
         self.core.registry.remove(self.id);
+        self.core.creates.clear_configuration_gate(self.id);
         self.core.questions.close_session(self.core.as_ref(), self.id);
         self.core.timers.close_session(self.id);
         if let Some(askpass) = &self.core.askpass {

@@ -17,7 +17,7 @@ fn request(f: &Fixture, target: Option<SessionId>) -> service::CreateParams {
     }
 }
 
-async fn log_session(f: &Fixture, principal: &Principal) -> SessionId {
+pub(super) async fn log_session(f: &Fixture, principal: &Principal) -> SessionId {
     let result = sessions_service::create(
         &f.core,
         principal,
@@ -193,6 +193,23 @@ async fn connected_attachment_refuses_prompts_until_state_matches() {
         f.pi_log()
     );
     assert!(!f.pi_log().contains("SENT:"));
+    assert!(matches!(send(&f, id).await, Err(PromptError::Busy)));
+    for (model, thinking_level) in [
+        (None, None),
+        (None, Some(ThinkingLevel::High)),
+        (Some("fake/fake-2".into()), None),
+    ] {
+        let mut partial = request(&f, Some(id));
+        partial.model = model;
+        partial.thinking_level = thinking_level;
+        let error = service::create(&f.core, &Principal::Person, partial)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+    }
+    service::create(&f.core, &Principal::Person, request(&f, Some(id)))
+        .await
+        .unwrap();
     send(&f, id).await.unwrap();
 }
 
@@ -238,4 +255,38 @@ async fn preexisting_queue_waits_and_refused_managed_prompt_can_retry() {
     assert_eq!(early.unwrap_err().code, ErrorCode::Busy);
     prompt().await.unwrap();
     assert_eq!(f.pi_log().matches("SENT:second turn").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_switch_holds_preexisting_queue_until_confirmed_retry() {
+    let f = Fixture::with(Pi::Fake { turn_ms: 0 }).await;
+    let gate = f.directory.join("startup-gate");
+    std::fs::write(&gate, "hold").unwrap();
+    let id = f.new_session().await.id;
+    send(&f, id).await.unwrap();
+
+    let mut attempt = request(&f, Some(id));
+    attempt.model = Some("fake/unknown".into());
+    let (failed, ()) = tokio::join!(
+        service::create(&f.core, &Principal::Person, attempt),
+        async {
+            f.until("attachment in progress", || f.core.creates.configuring(id))
+                .await;
+            std::fs::remove_file(gate).unwrap();
+        }
+    );
+    assert_eq!(failed.unwrap_err().code, ErrorCode::AgentUnavailable);
+    service::create(&f.core, &Principal::Person, request(&f, Some(id)))
+        .await
+        .unwrap();
+    f.until("preserved first prompt", || {
+        f.pi_log().contains("SENT:first turn")
+    })
+    .await;
+    let log = f.pi_log();
+    assert!(
+        log.find("MODEL:").unwrap() < log.find("SENT:first turn").unwrap(),
+        "{log}"
+    );
+    assert_eq!(log.matches("SENT:first turn").count(), 1);
 }

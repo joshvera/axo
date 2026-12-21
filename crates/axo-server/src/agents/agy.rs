@@ -193,6 +193,52 @@ fn create_params(f: &Fixture, target: Option<SessionId>) -> CreateParams {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn failed_agy_attachment_allows_pi_retry_only_without_prior_binding() {
+    if !scripted_peer("failed_agy_attachment_allows_pi_retry_only_without_prior_binding") {
+        return;
+    }
+    for bound in [true, false] {
+        let f = Fixture::with(crate::test_support::Pi::Fake { turn_ms: 0 }).await;
+        let id = crate::agents::creation_tests::log_session(&f, &Principal::Person).await;
+        if bound {
+            crate::sessions::attach_compute(&f.core, id, AgentKind::Agy, None, false)
+                .await
+                .unwrap();
+            f.wait_for_pi(id).await;
+            crate::sessions::close(&f.core, id).await.unwrap();
+        }
+        let mut attempt = create_params(&f, Some(id));
+        attempt.model = Some("antigravity/missing".into());
+        let error = service::create(&f.core, &Principal::Person, attempt)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, axo_managed_agents::ErrorCode::AgentUnavailable);
+        assert!(!f.core.registry.contains(id));
+        let trace = fs::read_to_string(f.directory.join("agy.log")).unwrap();
+        assert!(
+            trace.contains(if bound { "session/load" } else { "session/new" }),
+            "{trace}"
+        );
+
+        let mut retry = create_params(&f, Some(id));
+        retry.harness = "pi".into();
+        retry.model = Some("fake/fake-2".into());
+        let result = service::create(&f.core, &Principal::Person, retry).await;
+        if bound {
+            assert!(result.is_err(), "Pi reused an existing AGY conversation");
+            create(&f, Some(id)).await.unwrap();
+            let trace = fs::read_to_string(f.directory.join("agy.log")).unwrap();
+            assert_eq!(trace.matches("session/load").count(), 2, "{trace}");
+        } else {
+            let attached = result.unwrap();
+            assert_eq!(attached["agent"]["model"], "fake/fake-2");
+            prompt(&f, id, "pi-retry").await;
+            assert!(f.pi_log().contains("SENT:pi-retry"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn managed_agy_requires_http_and_session_access() {
     if !scripted_peer("managed_agy_requires_http_and_session_access") {
         return;

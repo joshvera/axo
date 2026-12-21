@@ -461,16 +461,25 @@ enum CreateLock {
     Attachment(SessionId),
 }
 
+struct PendingConfiguration {
+    model: bool,
+    thinking: bool,
+}
+
 /// Only overlapping requests share a lock. Never hold the map across an await.
 #[derive(Default)]
 pub(crate) struct CreateLocks {
     locks: Mutex<HashMap<CreateLock, Weak<tokio::sync::Mutex<()>>>>,
-    configuring: Mutex<HashSet<SessionId>>,
+    configuring: Mutex<HashMap<SessionId, PendingConfiguration>>,
 }
 
 impl CreateLocks {
     pub(crate) fn configuring(&self, id: SessionId) -> bool {
-        lock(&self.configuring).contains(&id)
+        lock(&self.configuring).contains_key(&id)
+    }
+
+    pub(crate) fn clear_configuration_gate(&self, id: SessionId) {
+        lock(&self.configuring).remove(&id);
     }
 
     async fn acquire(&self, key: CreateLock) -> tokio::sync::OwnedMutexGuard<()> {
@@ -494,17 +503,44 @@ struct ConfigurationGate<'a> {
 }
 
 impl<'a> ConfigurationGate<'a> {
-    fn begin(core: &'a Core, id: SessionId) -> Self {
-        lock(&core.creates.configuring).insert(id);
-        Self { core, id }
+    fn begin(
+        core: &'a Core,
+        id: SessionId,
+        model: bool,
+        thinking: bool,
+    ) -> Result<Option<Self>, ManagedError> {
+        let mut pending = lock(&core.creates.configuring);
+        // A partial retry cannot confirm an earlier uncertain switch. In
+        // particular, a plain attach must not consume the only create key.
+        if pending.get(&id).is_some_and(|prior| {
+            (prior.model && !model) || (prior.thinking && !thinking)
+        }) {
+            return Err(ManagedError::new(
+                ErrorCode::Busy,
+                "retry attachment with all previously requested configuration fields",
+            ));
+        }
+        if !model && !thinking {
+            return Ok(None);
+        }
+        pending.insert(id, PendingConfiguration { model, thinking });
+        Ok(Some(Self { core, id }))
+    }
+
+    async fn confirmed(self) -> std::io::Result<()> {
+        let id = self.id;
+        sessions::handle(self.core, id)?
+            .with(|session| session.confirm_configuration())
+            .await
     }
 }
 
 impl Drop for ConfigurationGate<'_> {
     fn drop(&mut self) {
-        lock(&self.core.creates.configuring).remove(&self.id);
-        if let Some(handle) = self.core.registry.get(self.id) {
-            handle.post(|session| session.drain_bound_prompts());
+        // Failed or cancelled switches on live compute keep its queue held.
+        // A failed launch may never have registered a Session to clean up.
+        if !self.core.registry.contains(self.id) {
+            self.core.creates.clear_configuration_gate(self.id);
         }
     }
 }
@@ -735,7 +771,7 @@ pub(crate) async fn create(
     }
 
     let _attachment;
-    let _gate;
+    let gate;
     let (record, opened) = if let Some(raw_sid) = params.session_id.as_deref() {
         let target_sid = SessionId::parse(raw_sid).ok_or_else(|| {
             ManagedError::new(
@@ -765,7 +801,12 @@ pub(crate) async fn create(
                 "use agents_configure for an already managed agent",
             ));
         }
-        _gate = configured.then(|| ConfigurationGate::begin(core, target_sid));
+        gate = ConfigurationGate::begin(
+            core,
+            target_sid,
+            model.is_some(),
+            params.thinking_level.is_some(),
+        )?;
         sessions::attach_compute(
             core,
             target_sid,
@@ -788,7 +829,12 @@ pub(crate) async fn create(
         let id = SessionId::new_v4()
             .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
         _attachment = core.creates.acquire(CreateLock::Attachment(id)).await;
-        _gate = configured.then(|| ConfigurationGate::begin(core, id));
+        gate = ConfigurationGate::begin(
+            core,
+            id,
+            model.is_some(),
+            params.thinking_level.is_some(),
+        )?;
         let record = sessions::create_in(
             core,
             folder,
@@ -870,6 +916,11 @@ pub(crate) async fn create(
         return Err(ManagedError::new(ErrorCode::Internal, err.to_string()));
     }
 
+    if let Some(gate) = gate {
+        gate.confirmed()
+            .await
+            .map_err(|e| ManagedError::new(ErrorCode::AgentUnavailable, e.to_string()))?;
+    }
     let (agent, _) = session_record_to_agent(&record);
     Ok(json!({ "agent": agent, "created": true }))
 }
