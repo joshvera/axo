@@ -10,6 +10,24 @@ import os, json, sys
 if sys.argv[1:]==["--version"]:
     print("1.6.1")
     sys.exit()
+if sys.argv[1:]==["mcp","list"]:
+    with open("inventory-context","w") as context:
+        context.write(os.environ["AXO_SESSION_CONTEXT"])
+    if os.path.exists("native-mcp"):
+        print("NAME  TYPE  STATUS   COMMAND/URL")
+        print("axo   http  enabled  http://127.0.0.1:9/mcp")
+    elif os.path.exists("disabled"):
+        print("NAME  TYPE  STATUS   COMMAND/URL")
+        print("axo   http  disabled  http://127.0.0.1:9/mcp")
+    elif os.path.exists("conflict"):
+        print("NAME  TYPE  STATUS   COMMAND/URL")
+        print("axo   http  enabled  http://127.0.0.1:99/mcp")
+    elif os.path.exists("list-error"):
+        print("private diagnostic")
+        sys.exit(1)
+    else:
+        print("No MCP servers configured.")
+    sys.exit()
 assert sys.argv[1:]==["acp","--stdio","--sandbox","--disable-telemetry"]
 def log(value):
     with open("agy.log","a") as file: print(value,file=file)
@@ -34,8 +52,12 @@ for line in sys.stdin:
             log("access denied")
             send(id=req["id"],error=dict(code=-32000,message="Authentication required"))
             continue
-        if not os.path.exists("no-http"): assert p["mcpServers"]==[dict(type="http",name="axo",url="http://127.0.0.1:9/mcp",headers=[])]
-        assert os.environ["AXO_SESSION_CONTEXT"]
+        if os.path.exists("native-mcp"):
+            if p["mcpServers"]: log("duplicate axo registration")
+            assert p["mcpServers"]==[]
+        elif not os.path.exists("no-http"): assert p["mcpServers"]==[dict(type="http",name="axo",url="http://127.0.0.1:9/mcp",headers=[])]
+        with open("inventory-context") as context:
+            assert context.read()==os.environ["AXO_SESSION_CONTEXT"]
         log(m)
         if m=="session/new":reply(sessionId="native",configOptions=options())
         else:
@@ -154,20 +176,30 @@ async fn managed_agy_requires_http_and_session_access() {
     if !scripted_peer("managed_agy_requires_http_and_session_access") {
         return;
     }
-    for marker in ["unauthenticated", "no-http"] {
+    for marker in [
+        "unauthenticated",
+        "no-http",
+        "disabled",
+        "conflict",
+        "list-error",
+    ] {
         let f = Fixture::new().await;
         fs::write(f.directory.join(marker), "").unwrap();
         axo_agent::antigravity::discover(&f.directory)
             .await
             .unwrap();
-        let error = create(&f, None).await.unwrap_err();
+        let error = create(&f, None)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("launch should reject {marker}"));
         assert!(!error.message.contains("Authentication required"));
+        assert!(!error.message.contains("private diagnostic"));
 
         let trace = f.directory.join("agy.log");
         if marker == "unauthenticated" {
             assert_eq!(fs::read_to_string(trace).unwrap(), "access denied\n");
         } else {
-            assert!(!trace.exists(), "session/new sent without HTTP MCP");
+            assert!(!trace.exists(), "session/new sent despite {marker}");
         }
     }
 }
@@ -220,6 +252,8 @@ async fn managed_agy_attach_failures() {
                 fs::write(&path, log.replacen(&id.to_string(), "another-session", 1)).unwrap();
             }
             "intact" => {
+                // Native setup may have changed since the original launch.
+                fs::write(f.directory.join("native-mcp"), "").unwrap();
                 let attached = create(&f, Some(id)).await.unwrap();
                 assert_eq!(attached["agent"]["id"], id.to_string());
                 f.wait_for_pi(id).await;
@@ -262,6 +296,7 @@ async fn managed_agy_turns() {
         return;
     }
     let mut f = Fixture::new().await;
+    fs::write(f.directory.join("native-mcp"), "").unwrap();
     let gate = f.directory.join("gate");
     assert!(
         std::process::Command::new("mkfifo")
@@ -275,7 +310,13 @@ async fn managed_agy_turns() {
         .write(true)
         .open(&gate)
         .unwrap();
-    let created = create(&f, None).await.unwrap();
+    let launch = create(&f, None).await;
+    let trace = fs::read_to_string(f.directory.join("agy.log")).unwrap_or_default();
+    assert!(
+        !trace.contains("duplicate axo registration"),
+        "ACP redefined native axo server"
+    );
+    let created = launch.unwrap();
     assert_eq!(created["agent"]["harness"], "agy");
     let id = SessionId::parse(created["agent"]["id"].as_str().unwrap()).unwrap();
     f.wait_for_pi(id).await;
