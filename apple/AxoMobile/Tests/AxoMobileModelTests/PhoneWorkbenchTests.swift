@@ -542,6 +542,14 @@ final class PhoneWorkbenchTests: XCTestCase {
     XCTAssertEqual(phone.availableCodingAgents, [.codex])
     XCTAssertEqual(phone.newChatAgent, .codex)
 
+    let refresh = Task { await phone.refreshAvailableCodingAgents(force: true) }
+    let advertised = try await channel.nextRequest("axo.remote.agents.list")
+    channel.reply(to: advertised.id, result: #"{"agents":["agy","codex"]}"#)
+    await refresh.value
+    XCTAssertEqual(phone.availableCodingAgents, [.codex, .agy])
+    phone.chooseAgent(.agy)
+    XCTAssertEqual(phone.newChatAgent, .agy)
+
     let empty = Task { await phone.refreshAvailableCodingAgents(force: true) }
     let next = try await channel.nextRequest("axo.remote.agents.list")
     channel.reply(to: next.id, result: #"{"agents":[]}"#)

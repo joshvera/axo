@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { PiModel, ProjectModel, ThinkingLevel } from "@axo/protocol";
+import { supportsDraftModel, type PiModel, type ProjectModel, type ThinkingLevel } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
 import { levelName, levelsOf, matchingModels, modelsByProvider } from "./pi-controls.ts";
 import { cloudProviderName, hasConnectedCloudModels, isAutoModel, orderedCloudModels } from "./providers.ts";
@@ -40,7 +40,7 @@ export function ModelPicker({ workbench, session, disabled, project }: {
   };
   const models = state?.kind === "loaded" ? state.items : [];
   const draft = session || project ? undefined : workbench.draftModelChoice;
-  const catalogOnly = !session && !project && workbench.newChatAgent === "claude-code";
+  const catalogOnly = !session && !project && !supportsDraftModel(workbench.newChatAgent);
   const current = session?.pi?.model ?? draft?.model ?? project?.value.model;
   const cloud = (project?.host ?? workbench.openHost)?.hostKind === "cloud";
   const actual = session?.pi?.actualModel;
@@ -209,7 +209,7 @@ export function ModelPicker({ workbench, session, disabled, project }: {
                   autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={128} value={query}
                   onChange={event => { setQuery(event.target.value); setHighlighted(0); }} onKeyDown={searchKeys} />
               </div>
-              {catalogOnly ? <p className="menu-note">Claude Code’s advertised models. Choose the model in Claude Code.</p> : null}
+              {catalogOnly ? <p className="menu-note">Choose the model in the agent’s own settings.</p> : null}
               {!session && !catalogOnly ? <button type="button" className="model-setting-row" onClick={() => {
                 if (project) project.onChange({ agent: project.value.agent });
                 if (project || workbench.chooseDraftModel(scope)) setOpen(false);

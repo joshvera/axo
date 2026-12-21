@@ -7,6 +7,9 @@ public enum CodingAgent: String, Codable, Sendable, CaseIterable, Identifiable {
   case codex
   case opencode
   case claudeCode = "claude-code"
+  case agy
+
+  public var supportsDraftModel: Bool { self != .claudeCode && self != .agy }
 
   public var id: String { rawValue }
   public var logoName: String { "agent-" + rawValue }
@@ -18,6 +21,7 @@ public enum CodingAgent: String, Codable, Sendable, CaseIterable, Identifiable {
     case .codex: "Codex"
     case .opencode: "OpenCode"
     case .claudeCode: "Claude Code"
+    case .agy: "Antigravity"
     }
   }
 }

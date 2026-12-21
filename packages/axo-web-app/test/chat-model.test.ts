@@ -21,7 +21,7 @@ import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
 import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, ordered, parseGrouping, sessionActivity, SessionPins, SessionSeen, compareChatTitles, workingFirst } from "../src/chat/sidebar.ts";
-import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
+import { agentLabel, ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
   const document = webviewDocument("<p>graph</p>", { scheme: "dark", reducedMotion: false, vars: { "--bg": "transparent" } });
@@ -997,6 +997,57 @@ async function forkWorkbench(agent: Session["agent"] = "pi") {
   workbench.setDraft("Keep my draft");
   return { workbench, account };
 }
+
+test("Antigravity steering refusal preserves the draft without sending a different delivery", async t => {
+  const { workbench, account } = await forkWorkbench("agy");
+  t.after(() => workbench.dispose());
+  account.failNext = new AxoRpcError("Steering unavailable", -32602);
+  assert.deepEqual(await workbench.send("steer"), { kind: "failed" });
+  const prompts = account.commands.filter(call => call.method === "axo.remote.session.prompt");
+  assert.deepEqual(prompts.map(call => [call.params.sessionId, call.params.delivery]), [[sid(1), "steer"]]);
+  assert.deepEqual(workbench.followUps, []);
+  assert.equal(workbench.draft(), "Keep my draft");
+});
+
+test("fork: Antigravity requires a compatible plan and an explicit alternative selection", async t => {
+  const { workbench, account } = await forkWorkbench();
+  t.after(() => workbench.dispose());
+  account.answers.set(forkPlanMethod, planFor({ kind: "choose", agents: ["codex"] }));
+  workbench.chooseHost(forkTarget.hostId);
+  await tick();
+  workbench.chooseHostForkAgent("agy");
+  await workbench.confirmHostFork("");
+  assert.deepEqual(forkCalls(account), []);
+  workbench.cancelHostFork();
+
+  account.answers.set(forkPlanMethod, planFor({ kind: "choose", agents: ["agy"] }));
+  account.answers.set(forkMethod, { session: { sessionId: sid(7) } });
+  workbench.chooseHost(forkTarget.hostId);
+  await tick();
+  await workbench.confirmHostFork("");
+  assert.deepEqual(forkCalls(account), []);
+  workbench.chooseHostForkAgent("agy");
+  await workbench.confirmHostFork("");
+  assert.deepEqual(forkCalls(account).map(call => call.params.agent), ["agy"]);
+  assert.equal(workbench.selectedSession?.agent, "agy");
+  assert.equal(workbench.selectedSession?.sessionId, sid(7));
+  assert.equal(workbench.draft(), "");
+  workbench.selectChat(hostId, sid(1));
+  assert.equal(workbench.draft(), "Keep my draft");
+});
+
+test("fork: an unavailable Antigravity source plan cannot create a child", async t => {
+  const { workbench, account } = await forkWorkbench("agy");
+  t.after(() => workbench.dispose());
+  account.answers.set(forkPlanMethod, { sourceAgent: "agy", historyFormat: "test", decision: { kind: "unavailable" } });
+  workbench.chooseHost(forkTarget.hostId);
+  await tick();
+  assert.equal(plans(account).length, 1);
+  workbench.chooseHostForkAgent("pi");
+  await workbench.confirmHostFork("");
+  assert.deepEqual(forkCalls(account), []);
+  assert.equal(workbench.draft(), "Keep my draft");
+});
 
 test("fork: cancel a pending plan; keep omits agent and opens only the returned child", async () => {
   const { workbench, account } = await forkWorkbench();
@@ -2134,6 +2185,16 @@ test("agent discovery filters the selected host and prevents unavailable choices
   assert.equal(workbench.newChatAgent, "codex");
   workbench.chooseAgent("claude-code");
   assert.equal(workbench.newChatAgent, "codex");
+  workbench.chooseAgent("agy");
+  assert.equal(workbench.newChatAgent, "codex");
+  account.answers.set("axo.remote.agents.list", { agents: ["agy", "codex"] });
+  await workbench.refreshAvailableCodingAgents();
+  assert.deepEqual(workbench.availableCodingAgents, ["codex", "agy"]);
+  workbench.chooseAgent("agy");
+  assert.equal(workbench.newChatAgent, "agy");
+  assert.equal(agentLabel(workbench.newChatAgent), "Antigravity");
+  workbench.chooseAgent("codex");
+  assert.equal(workbench.newChatAgent, "codex");
   account.answers.set("axo.remote.agents.list", { agents: [] });
   await workbench.refreshAvailableCodingAgents();
   workbench.setDraft("hello");
@@ -2293,6 +2354,37 @@ test("restart asks the Mac once and says Restarting until the agent is ready aga
   assert.equal(chat.restarting, false);
   assert.match(workbench.failure ?? "", /Could not restart/);
   workbench.dispose();
+});
+
+test("Antigravity uses the host default for drafts and offers the active session catalog", async t => {
+  const account = new FakeAccount();
+  const model: PiModel = { provider: "test", id: "reasoner", name: "Reasoner", thinkingLevels: ["off", "high"] };
+  account.hello.sessions[0]!.metadata.agent = "agy";
+  account.answers.set("axo.remote.agents.list", { agents: ["agy"] });
+  account.answers.set("axo.remote.agents.models", { models: [model] });
+  account.answers.set("axo.remote.session.models", { models: [model] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  await workbench.refreshAvailableCodingAgents();
+  await workbench.loadDraftModels();
+  assert.equal(workbench.newChatAgent, "agy");
+  assert.equal(workbench.draftModels?.kind, "loaded");
+  assert.equal(workbench.chooseDraftModel(workbench.draftCatalogScope, model, "high"), false);
+  assert.equal(workbench.draftModelChoice, undefined);
+
+  workbench.selectChat(hostId, sid(1));
+  assert.equal(workbench.selectedSession?.agent, "agy");
+  await workbench.loadModels(sid(1));
+  assert.deepEqual(workbench.chat(sid(1)).models, { kind: "loaded", items: [model] });
+  const choice = { provider: model.provider, id: model.id };
+  assert.ok(await workbench.setModel(sid(1), { model: choice }));
+  assert.ok(await workbench.setModel(sid(1), { thinkingLevel: "high" }));
+  const writes = account.commands.filter(call => call.method === "axo.remote.session.model.set");
+  assert.deepEqual(writes.map(call => call.params), [
+    { target: { hostId, hostGeneration }, sessionId: sid(1), model: choice },
+    { target: { hostId, hostGeneration }, sessionId: sid(1), thinkingLevel: "high" },
+  ]);
 });
 
 test("what Pi runs comes with the chat's listing; its models and commands are read when their menus open", async () => {

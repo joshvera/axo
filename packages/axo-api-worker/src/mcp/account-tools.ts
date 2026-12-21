@@ -170,6 +170,7 @@ function isAfterHostCursor(agent: Record<string, unknown>, hostCursor: string | 
   return sortTs < cursorTs || (sortTs === cursorTs && rawId < cursorId);
 }
 
+// Keep the legacy fallback for unprobed hosts. Only advertise agy and its deliveries from host discovery.
 const DEFAULT_MANAGED_AGENTS_CAPABILITIES = {
   version: EXTENSION_VERSION,
   harnesses: [
@@ -1203,13 +1204,14 @@ async function handleFleetAgentsCreate(
       );
     }
   } else if (!target) {
-    target = await pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx);
+    const harness = args.harness === undefined ? defaults?.agent : args.harness;
+    target = await pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx, harness);
     if (!target) {
       return jsonRpcResult(
         rpcId,
         managedAgentsErrorResult(
           "agentUnavailable",
-          "No online machine with managed agents support is available on this account.",
+          "No online machine advertises the requested harness.",
           "safe",
         ),
       );
@@ -1923,6 +1925,15 @@ async function handleFleetTaskMethod(
 
 // ─── Capabilities, rewriting, and workspace URI parsing ──────────────────────
 
+function managedAgentsExtension(result: Record<string, unknown>): Record<string, unknown> | null {
+  const caps = result.capabilities;
+  if (!isRecord(caps)) return null;
+  const extensions = isRecord(caps.extensions) ? caps.extensions : caps.experimental;
+  if (!isRecord(extensions)) return null;
+  const extension = extensions[EXTENSION_ID];
+  return isRecord(extension) ? extension : null;
+}
+
 async function discoverFleetCapabilities(
   accountId: string,
   clientId: string,
@@ -1946,16 +1957,7 @@ async function discoverFleetCapabilities(
       );
       if ("error" in outcome || !isRecord(outcome.result) || !isRecord(outcome.result.response)) return null;
       const resp = outcome.result.response;
-      if (!isRecord(resp.result) || !isRecord(resp.result.capabilities)) return null;
-      const caps = resp.result.capabilities;
-      const exts = isRecord(caps.extensions)
-        ? caps.extensions
-        : isRecord(caps.experimental)
-          ? caps.experimental
-          : null;
-      if (!exts) return null;
-      const ext = exts[EXTENSION_ID];
-      return isRecord(ext) ? ext : null;
+      return isRecord(resp.result) ? managedAgentsExtension(resp.result) : null;
     }),
   );
 
@@ -1984,6 +1986,7 @@ async function pickDefaultManagedAgentsHost(
   clientId: string,
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
+  harness?: unknown,
 ): Promise<ResolvedHost | null> {
   const onlineHosts = hosts.filter((h) => h.online);
   if (onlineHosts.length === 0) return null;
@@ -2003,6 +2006,10 @@ async function pickDefaultManagedAgentsHost(
       if ("error" in outcome || !isRecord(outcome.result) || !isRecord(outcome.result.response)) return null;
       const resp = outcome.result.response;
       if ("error" in resp || !isRecord(resp.result)) return null;
+      if (harness !== undefined) {
+        const harnesses = managedAgentsExtension(resp.result)?.harnesses;
+        if (!Array.isArray(harnesses) || !harnesses.some(h => isRecord(h) && h.id === harness)) return null;
+      }
       return host;
     }),
   );
@@ -2348,10 +2355,9 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
           idempotencyKey: keySchema,
           harness: {
             ...idSchema,
-            description:
-              profile === "managed-agents"
-                ? "Harness ID to launch."
-                : "Omit for new project agents to use a configured project harness. Otherwise required.",
+            description: "Use a harness advertised by the target host (agy for Antigravity). " +
+              (profile === "managed-agents" ? "Required."
+                : "Omit for new project agents to use a configured project harness. Otherwise required."),
           },
           name: { type: "string", minLength: 1, maxLength: 80 },
           emoji: { type: "string", minLength: 1, maxLength: 16 },

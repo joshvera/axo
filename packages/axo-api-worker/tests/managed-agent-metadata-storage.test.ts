@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { clientSessionSchema } from "@axo/protocol";
 import { ManagedAgentMetadata } from "../src/mcp/agent-metadata";
 import type { HostCommandOutcome } from "../src/host-do";
 import { sqlStorage } from "./sql-storage";
@@ -60,4 +61,20 @@ test("create metadata idempotency rejects changed input, recovers an ambiguous c
   const conflict = data(await store.call(input("agents_create", { idempotencyKey: "create-key", harness: "pi", purpose: "Different" }), true, recover));
   assert.equal(conflict.error?.code, "idempotencyConflict");
   assert.equal(calls, 3, "conflicting metadata never reaches the daemon");
+});
+
+test("offline MCP reads preserve Antigravity session identity without implying availability", async () => {
+  const sql = sqlStorage();
+  ManagedAgentMetadata.migrate(sql);
+  const session = clientSessionSchema.parse({
+    hostId: id, sessionId: id, epoch: null, head: 0, status: null,
+    metadata: { name: null, emoji: null, folderName: null, hasAgent: true, agent: "agy",
+      createdAt: null, lastMessageAt: null, archived: false },
+  });
+  const store = new ManagedAgentMetadata(sql, () => [session], () => {});
+  const result = data(await store.call(input("agents_get", { agentId: id }), false, async () => {
+    throw new Error("Unexpected offline forwarding");
+  }));
+  assert.equal(result.agent.harness, "agy");
+  assert.equal(result.agent.status, "unavailable");
 });

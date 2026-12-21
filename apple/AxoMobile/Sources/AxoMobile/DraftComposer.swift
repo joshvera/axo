@@ -80,7 +80,7 @@ struct DraftComposer: View {
         chooseLevel: { level in phone.chooseModel(choice?.model, thinkingLevel: level, for: destination, agent: draftAgent) },
         useDefault: session == nil ? { phone.chooseModel(nil, for: destination, agent: draftAgent) } : nil,
         modelsFailure: session == nil ? (workbench.draftModelsAgent == draftAgent ? workbench.draftModelsFailure : nil) : workbench.failure,
-        catalogOnly: session == nil && draftAgent == .claudeCode,
+        catalogOnly: session == nil && !draftAgent.supportsDraftModel,
         supportsCommands: false)
     }
     guard let session else { return nil }
