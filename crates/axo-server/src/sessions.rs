@@ -260,6 +260,8 @@ pub(crate) async fn latest_in_folder(
 
 pub(crate) enum Transcript {
     New,
+    /// The managed creator reserved this id before the session became visible.
+    Managed(SessionId),
     Import(PathBuf),
     LocalFork(PathBuf),
     PeerFork {
@@ -283,7 +285,7 @@ pub(crate) async fn create_in(
         ));
     }
     let session_id = match &history {
-        Transcript::PeerFork { id, .. } => *id,
+        Transcript::Managed(id) | Transcript::PeerFork { id, .. } => *id,
         _ => SessionId::new_v4()?,
     };
     let session_uuid = session_id.to_string();
@@ -301,7 +303,7 @@ pub(crate) async fn create_in(
         )?),
         _ => None,
     };
-    let has_history = !matches!(history, Transcript::New);
+    let has_history = !matches!(history, Transcript::New | Transcript::Managed(_));
     if has_history {
         let (destination, workspace) = (transcript.clone(), folder.clone());
         tokio::task::spawn_blocking(move || match history {
@@ -310,7 +312,7 @@ pub(crate) async fn create_in(
                 copy_transcript(&source, &destination, &workspace, Some(session_id))
             }
             Transcript::PeerFork { staged, .. } => staged.publish(&destination),
-            Transcript::New => Ok(()),
+            Transcript::New | Transcript::Managed(_) => Ok(()),
         })
         .await
         .map_err(io::Error::other)??;

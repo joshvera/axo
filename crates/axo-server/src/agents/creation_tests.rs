@@ -124,3 +124,118 @@ async fn failed_attach_releases_only_new_compute_and_preserves_the_log() {
         .unwrap();
     assert_eq!(retry["agent"]["id"], log.to_string());
 }
+
+async fn send(f: &Fixture, id: SessionId) -> Result<(), crate::session::prompts::PromptError> {
+    use crate::session::prompts::{Origin, Outgoing};
+    use axo_protocol::rpc::{PromptDelivery, PromptText};
+    crate::sessions::prompt(
+        &f.core,
+        Outgoing {
+            session_id: id,
+            text: PromptText::parse("first turn".to_owned()).unwrap(),
+            delivery: PromptDelivery::FollowUp,
+            origin: Origin::Person,
+        },
+        None,
+        Vec::new(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binding_cannot_flush_a_prompt_before_configuration() {
+    use crate::session::prompts::PromptError;
+    let f = Fixture::with(Pi::Fake { turn_ms: 0 }).await;
+    let gate = f.directory.join("startup-gate");
+    std::fs::write(&gate, "hold").unwrap();
+    let (created, (id, early)) = tokio::join!(
+        service::create(&f.core, &Principal::Person, request(&f, None)),
+        async {
+            f.until("published session", || !f.core.catalog.records().is_empty())
+                .await;
+            let id = f.core.catalog.records()[0].id;
+            let early = send(&f, id).await;
+            std::fs::remove_file(gate).unwrap();
+            (id, early)
+        }
+    );
+    created.unwrap();
+    assert!(
+        matches!(early, Err(PromptError::Busy)),
+        "{early:?} {}",
+        f.pi_log()
+    );
+    assert!(!f.pi_log().contains("SENT:"));
+    send(&f, id).await.unwrap();
+    assert!(f.pi_log().contains("SENT:first turn"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connected_attachment_refuses_prompts_until_state_matches() {
+    use crate::session::prompts::PromptError;
+    let f = Fixture::with(Pi::Fake { turn_ms: 0 }).await;
+    let id = f.new_session().await.id;
+    f.wait_for_pi(id).await;
+    let mut req = request(&f, Some(id));
+    // Fake Pi accepts the command but reports provider "fake".
+    req.model = Some("other/fake-2".into());
+    let (failed, early) = tokio::join!(service::create(&f.core, &Principal::Person, req), async {
+        f.until("accepted switch", || f.pi_log().contains("MODEL:"))
+            .await;
+        send(&f, id).await
+    });
+    assert_eq!(failed.unwrap_err().code, ErrorCode::AgentUnavailable);
+    assert!(
+        matches!(early, Err(PromptError::Busy)),
+        "{early:?} {}",
+        f.pi_log()
+    );
+    assert!(!f.pi_log().contains("SENT:"));
+    send(&f, id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preexisting_queue_waits_and_refused_managed_prompt_can_retry() {
+    let f = Fixture::with(Pi::Fake { turn_ms: 0 }).await;
+    let gate = f.directory.join("startup-gate");
+    std::fs::write(&gate, "hold").unwrap();
+    let id = f.new_session().await.id;
+    send(&f, id).await.unwrap();
+    let prompt = || {
+        service::prompt(
+            &f.core,
+            &Principal::Person,
+            service::PromptParams {
+                agent_id: id.to_string(),
+                request_id: "retry-after-config".into(),
+                text: "second turn".into(),
+                delivery: None,
+            },
+        )
+    };
+    let (created, early) = tokio::join!(
+        service::create(&f.core, &Principal::Person, request(&f, Some(id))),
+        async {
+            f.until("attachment in progress", || f.core.creates.configuring(id))
+                .await;
+            let early = prompt().await;
+            std::fs::remove_file(gate).unwrap();
+            early
+        }
+    );
+    created.unwrap();
+    f.until("first prompt after bind", || {
+        f.pi_log().contains("SENT:first turn")
+    })
+    .await;
+    let log = f.pi_log();
+    assert!(
+        log.find("MODEL:").unwrap() < log.find("SENT:first turn").unwrap(),
+        "{log}"
+    );
+    assert_eq!(early.unwrap_err().code, ErrorCode::Busy);
+    prompt().await.unwrap();
+    assert_eq!(f.pi_log().matches("SENT:second turn").count(), 1);
+}

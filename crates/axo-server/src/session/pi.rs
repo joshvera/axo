@@ -1520,7 +1520,13 @@ impl Session {
         &mut self,
         mut prompt: Prompt,
     ) -> Result<Admission, PromptError> {
+        if self.core.creates.configuring(self.id) {
+            return Err(PromptError::Busy);
+        }
         self.wake(None).await;
+        if self.core.creates.configuring(self.id) {
+            return Err(PromptError::Busy);
+        }
         let asking = self
             .core
             .questions
@@ -1794,6 +1800,20 @@ impl Session {
         let Some(pi) = &mut self.pi else { return };
         pi.startup_link_failures = 0;
         pi.activity.get_or_insert_default().connected = true;
+        self.drain_bound_prompts();
+    }
+
+    pub(crate) fn drain_bound_prompts(&mut self) {
+        let id = self.id;
+        let Some(pi) = &mut self.pi else { return };
+        if !pi.connected() {
+            return;
+        }
+        if self.core.creates.configuring(id) {
+            // Configuration waits for a connected link, even while delivery is held.
+            self.publish();
+            return;
+        }
         // Never deliver replacement-runtime work back to the old Pi while it exits. A flush
         // still running takes what queued behind it when it ends.
         if pi.restart || pi.flushing || self.core.is_stopping() {
@@ -1871,7 +1891,7 @@ impl Session {
         let stopping = self.core.is_stopping();
         let Some(pi) = &mut self.pi else { return };
         pi.flushing = false;
-        if pi.queued.is_empty() || pi.restart || stopping {
+        if pi.queued.is_empty() || pi.restart || stopping || self.core.creates.configuring(self.id) {
             return;
         }
         let queued = std::mem::take(&mut pi.queued);

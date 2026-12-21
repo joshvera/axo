@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::agents::history;
 use crate::agents::tracker::{ReconcileReason, reconcile_session};
 use crate::catalog::PiPhase;
-use crate::core::Core;
+use crate::core::{Core, lock};
 use crate::ops;
 use crate::session::prompts::{self, Origin, PromptError, QUEUED_PROMPT_WAIT};
 use crate::sessions;
@@ -463,12 +463,19 @@ enum CreateLock {
 
 /// Only overlapping requests share a lock. Never hold the map across an await.
 #[derive(Default)]
-pub(crate) struct CreateLocks(Mutex<HashMap<CreateLock, Weak<tokio::sync::Mutex<()>>>>);
+pub(crate) struct CreateLocks {
+    locks: Mutex<HashMap<CreateLock, Weak<tokio::sync::Mutex<()>>>>,
+    configuring: Mutex<HashSet<SessionId>>,
+}
 
 impl CreateLocks {
+    pub(crate) fn configuring(&self, id: SessionId) -> bool {
+        lock(&self.configuring).contains(&id)
+    }
+
     async fn acquire(&self, key: CreateLock) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
-            let mut locks = crate::core::lock(&self.0);
+            let mut locks = lock(&self.locks);
             locks.retain(|_, weak| weak.strong_count() > 0);
             let slot = locks.entry(key).or_default();
             let lock = slot.upgrade().unwrap_or_default();
@@ -476,6 +483,29 @@ impl CreateLocks {
             lock
         };
         lock.lock_owned().await
+    }
+}
+
+/// The target lock excludes another create for this id. Install this gate
+/// before publishing compute and keep it through owner commit or cleanup.
+struct ConfigurationGate<'a> {
+    core: &'a Core,
+    id: SessionId,
+}
+
+impl<'a> ConfigurationGate<'a> {
+    fn begin(core: &'a Core, id: SessionId) -> Self {
+        lock(&core.creates.configuring).insert(id);
+        Self { core, id }
+    }
+}
+
+impl Drop for ConfigurationGate<'_> {
+    fn drop(&mut self) {
+        lock(&self.core.creates.configuring).remove(&self.id);
+        if let Some(handle) = self.core.registry.get(self.id) {
+            handle.post(|session| session.drain_bound_prompts());
+        }
     }
 }
 
@@ -705,6 +735,7 @@ pub(crate) async fn create(
     }
 
     let _attachment;
+    let _gate;
     let (record, opened) = if let Some(raw_sid) = params.session_id.as_deref() {
         let target_sid = SessionId::parse(raw_sid).ok_or_else(|| {
             ManagedError::new(
@@ -734,6 +765,7 @@ pub(crate) async fn create(
                 "use agents_configure for an already managed agent",
             ));
         }
+        _gate = configured.then(|| ConfigurationGate::begin(core, target_sid));
         sessions::attach_compute(
             core,
             target_sid,
@@ -753,10 +785,14 @@ pub(crate) async fn create(
             _ => ManagedError::new(ErrorCode::Internal, e.to_string()),
         })?
     } else {
+        let id = SessionId::new_v4()
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        _attachment = core.creates.acquire(CreateLock::Attachment(id)).await;
+        _gate = configured.then(|| ConfigurationGate::begin(core, id));
         let record = sessions::create_in(
             core,
             folder,
-            sessions::Transcript::New,
+            sessions::Transcript::Managed(id),
             session_name,
             agent_kind,
         )
@@ -879,6 +915,11 @@ pub(crate) async fn prompt(
                 "requestId was already used with different text or delivery",
             )),
         };
+    }
+
+    // Avoid publishing a submission that prompt admission will refuse.
+    if core.creates.configuring(session_id) {
+        return Err(ManagedError::new(ErrorCode::Busy, "Agent is being configured."));
     }
 
     // Check per-harness delivery support BEFORE recording anything (§5.4 / Phase 6).
