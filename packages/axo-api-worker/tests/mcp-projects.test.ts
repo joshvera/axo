@@ -410,11 +410,14 @@ test("agents_create({ projectId }) validates project before creation, strips pro
     return { saved: modelAccepted };
   });
 
-  // Before any defaults are set, existing clients keep selecting the harness.
+  // An unconfigured project uses the deployment default unless the caller selects a different harness.
   const unconfigured = { idempotencyKey: "no-default", workspace: "file://mac_studio/tmp", projectId };
-  const missing = await callTool(h, owner.headers, "agents_create", unconfigured);
-  assert.equal(missing.isError, true);
-  assert.equal(receivedFrames.length, 0);
+  const fallback = await callTool(h, owner.headers, "agents_create", { ...unconfigured, idempotencyKey: "fallback" });
+  assert.equal(fallback.isError, false);
+  assert.deepEqual(writes, [{ target: { hostId: host.hostId, hostGeneration: host.hostGeneration },
+    sessionId: newSessionId, model: { provider: "codex", id: "gpt-6.3-astra" }, thinkingLevel: "medium" }]);
+  writes.length = 0;
+  receivedFrames.length = 0;
   const legacy = await callTool(h, owner.headers, "agents_create", { ...unconfigured, harness: "pi" });
   assert.equal(legacy.isError, false);
   assert.equal(legacy.data.projectFiled, true);
@@ -478,12 +481,21 @@ test("agents_create({ projectId }) validates project before creation, strips pro
   const fetched = await callTool(h, owner.headers, "projects_get", { projectId });
   const proj = PROJECT_TOOLS.projects_get.output.parse(fetched.data).project;
   assert.deepEqual(proj.sessions.map((s) => s.id), [`mac_studio:${oldSessionId}`, `mac_studio:${newSessionId}`]);
+  newSessionId = crypto.randomUUID();
+  const override = await callTool(h, owner.headers, "agents_create", {
+    ...unconfigured, idempotencyKey: "override", model: "codex/custom", effort: "low",
+  });
+  assert.equal(override.isError, false);
+  assert.deepEqual((receivedFrames.at(-1)?.params as { arguments: unknown }).arguments,
+    { idempotencyKey: "override", harness: "codex", workspace: "/tmp" });
+  assert.deepEqual(writes.at(-1), { target: { hostId: host.hostId, hostGeneration: host.hostGeneration },
+    sessionId: newSessionId, model: { provider: "codex", id: "custom" }, thinkingLevel: "low" });
   modelAccepted = false;
   newSessionId = crypto.randomUUID();
   const failed = await callTool(h, owner.headers, "agents_create", {
     idempotencyKey: "model-failure", harness: "codex", workspace: "file://mac_studio/tmp", projectId,
   });
   assert.equal(failed.isError, true);
-  assert.match(JSON.stringify(failed.data), /could not set the project model/);
-  assert.equal(writes.length, 2);
+  assert.match(JSON.stringify(failed.data), /could not confirm.*before sending a prompt/);
+  assert.equal(writes.length, 3);
 });

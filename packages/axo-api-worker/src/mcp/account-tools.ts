@@ -1,4 +1,4 @@
-import type { ProjectModel } from "@axo/protocol";
+import { agentKindSchema, piModelRefSchema, supportsDraftModel, thinkingLevelSchema, type ProjectModel } from "@axo/protocol";
 import { agentSessions, agentSessionsTool } from "./agent-sessions";
 import { HarnessCapabilitySchema, IdSchema } from "../../../../mcp/managed-agents/schema/draft/schema";
 import { CLOUD_HOST_KIND } from "../cloud-host";
@@ -140,7 +140,7 @@ const PER_HOST_MANAGED_AGENT_ALLOWED_KEYS: Readonly<Record<string, ReadonlySet<s
   agents_list: new Set(["status", "limit", "cursor"]),
   agents_get: new Set(["agentId"]),
   agents_sessions: new Set(["agentId", "limit", "cursor"]),
-  agents_create: new Set(["idempotencyKey", "harness", "name", "emoji", "purpose", "statusText", "sessionId", "model", "instructions", "workspace"]),
+  agents_create: new Set(["idempotencyKey", "harness", "name", "emoji", "purpose", "statusText", "sessionId", "model", "thinkingLevel", "effort", "instructions", "workspace"]),
   agents_update: new Set(["agentId", "name", "emoji", "purpose", "statusText"]),
   agents_prompt: new Set(["agentId", "requestId", "text", "delivery"]),
   agents_submission: new Set(["agentId", "submissionId", "waitMs"]),
@@ -580,6 +580,10 @@ export async function serveHostManagedAgentsMcp(
           managedAgentsErrorResult("unsupported", unknownArgsMessage(toolName, unknown, perHostAllowed), "never"),
         );
       }
+      if (toolName === "agents_create") {
+        return handleAccountToolCall(request.url, env, exports, body, caller.accountId, caller.sessionDigest,
+          clientId, access, hosts, ctx, "all", target);
+      }
       if (toolName === "agents_sessions") {
         return respondAgentSessions(body.id ?? null, rawArgs, target, hosts, caller.accountId, clientId, access, exports, ctx, false);
       }
@@ -656,9 +660,10 @@ export async function serveHostManagedAgentsMcp(
       // Worker contract, which this endpoint executes, without upgrading the daemon.
       const tools = resp.result.tools.filter(tool => !isRecord(tool) || (tool.name !== "agents_update" && tool.name !== "agents_sessions")).map(tool => {
         if (!isRecord(tool) || tool.name !== "agents_create" || !isRecord(tool.inputSchema)) return tool;
-        return { ...tool, inputSchema: { ...tool.inputSchema, properties: {
+        return { ...tool, inputSchema: { ...tool.inputSchema,
+          required: ["idempotencyKey"], properties: {
           ...(isRecord(tool.inputSchema.properties) ? tool.inputSchema.properties : {}),
-          purpose: agentTextProperty, statusText: agentTextProperty,
+          ...creationSettingsSchema, purpose: agentTextProperty, statusText: agentTextProperty,
           sessionId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" },
         } } };
       });
@@ -716,6 +721,7 @@ async function handleAccountToolCall(
   hosts: ResolvedHost[],
   ctx: ExecutionContext,
   profile: McpProfile = "all",
+  pinnedHost?: ResolvedHost,
 ): Promise<Response> {
   if (!isRecord(body.params) || typeof body.params.name !== "string") {
     return jsonRpcError(body.id ?? null, -32602, "tools/call requires params.name");
@@ -923,6 +929,7 @@ async function handleAccountToolCall(
       projectsContext(),
       supervisionContext(),
       profile,
+      pinnedHost,
     );
   }
 
@@ -1161,6 +1168,47 @@ async function handleFleetAgentsList(
   return jsonRpcResult(rpcId, toolSuccessResult(payload));
 }
 
+// Deployment policy for Josh's self-hosted Worker. Project choices replace it as a unit.
+const deploymentModel: ProjectModel = {
+  agent: "codex", model: { provider: "codex", id: "gpt-6.3-astra" }, thinkingLevel: "medium",
+};
+const creationSettingsSchema = {
+  model: { type: "string", minLength: 1, description: "New session model as provider/id, or a bare Codex model ID." },
+  thinkingLevel: { type: "string", enum: thinkingLevelSchema.options },
+  effort: { type: "string", enum: thinkingLevelSchema.options, description: "Alias for thinkingLevel." },
+};
+const modelIdentity = piModelRefSchema.pick({ provider: true, id: true });
+
+function creationSettings(args: Record<string, unknown>, harness: string, defaults: ProjectModel | undefined, cloud: boolean) {
+  const inherited = defaults?.agent === harness ? defaults : undefined;
+  let model = inherited?.model;
+  const effort = args.effort === undefined ? args.thinkingLevel : args.effort;
+  if (args.model !== undefined || effort !== undefined) {
+    if (args.sessionId !== undefined) return { error: "Model and effort overrides require a new session." };
+    const agent = agentKindSchema.safeParse(harness);
+    if (!agent.success || !supportsDraftModel(agent.data)) return { error: "This harness does not support model or effort overrides." };
+  }
+  if (args.model !== undefined) {
+    const value = typeof args.model === "string" ? args.model.trim() : "";
+    if (!value) return { error: "Specify a nonempty model." };
+    if (cloud) {
+      // Cloud resolves bare IDs and includes the original model string in its creation fingerprint.
+      model = undefined;
+    } else {
+      const slash = value.indexOf("/");
+      const provider = slash < 0 ? (harness === "codex" ? "codex" : undefined) : value.slice(0, slash).trim();
+      const parsed = modelIdentity.safeParse({ provider, id: value.slice(slash + 1).trim() });
+      if (!parsed.success) return { error: "Specify model as provider/id or a bare Codex model ID." };
+      model = parsed.data;
+    }
+  }
+  if (args.thinkingLevel !== undefined && effort !== args.thinkingLevel) return { error: "effort and thinkingLevel must agree." };
+  const level = thinkingLevelSchema.optional().safeParse(effort);
+  if (!level.success) return { error: "Invalid thinking level." };
+  const thinkingLevel = level.data ?? inherited?.thinkingLevel;
+  return { settings: model || thinkingLevel ? { model, thinkingLevel } : undefined };
+}
+
 async function handleFleetAgentsCreate(
   env: ManagedAgentsMcpEnv,
   body: JsonRpcRequest,
@@ -1173,6 +1221,7 @@ async function handleFleetAgentsCreate(
   projectsCtx: FleetProjectsContext,
   supervisionCtx: FleetSupervisionContext,
   profile: McpProfile = "all",
+  pinnedHost?: ResolvedHost,
 ): Promise<Response> {
   const rpcId = body.id ?? null;
 
@@ -1205,7 +1254,7 @@ async function handleFleetAgentsCreate(
   // Validate optional projectId BEFORE creating compute on the host so archived or unknown
   // projects never leave an orphaned session behind.
   let targetProjectId: string | undefined;
-  let defaults: ProjectModel | undefined;
+  let defaults = args.sessionId === undefined ? deploymentModel : undefined;
   if (args.projectId !== undefined) {
     if (profile === "managed-agents") {
       return jsonRpcResult(
@@ -1221,19 +1270,19 @@ async function handleFleetAgentsCreate(
       );
     }
     targetProjectId = validated.projectId;
-    if (args.sessionId === undefined) defaults = validated.sessionModel;
+    if (args.sessionId === undefined && validated.sessionModel) defaults = validated.sessionModel;
   }
-  if (args.harness === undefined && !defaults) {
-    return jsonRpcResult(rpcId, managedAgentsErrorResult("invalidArgument",
-      "Specify a harness unless creating a new session with a project default.", "never"));
-  }
+  const selected = IdSchema.safeParse(args.harness === undefined ? defaults?.agent : args.harness);
+  if (!selected.success) return jsonRpcResult(rpcId, managedAgentsErrorResult("invalidArgument",
+    "Specify a valid harness. Attaching to an existing session requires an explicit harness.", "never"));
+  const harness = selected.data;
 
   const rawWorkspace = typeof args.workspace === "string" ? args.workspace : undefined;
   const parsedWorkspace = parseWorkspaceTarget(rawWorkspace, hosts);
 
-  let target: ResolvedHost | null = null;
+  let target: ResolvedHost | null = pinnedHost ?? null;
   let forwardedSessionId: string | undefined;
-  if (typeof args.sessionId === "string" && args.sessionId.trim()) {
+  if (!pinnedHost && typeof args.sessionId === "string" && args.sessionId.trim()) {
     const decodedSid = decodeFleetId(args.sessionId.trim());
     if (decodedSid) {
       forwardedSessionId = decodedSid.rawId;
@@ -1278,7 +1327,6 @@ async function handleFleetAgentsCreate(
       );
     }
   } else if (!target) {
-    const harness = args.harness === undefined ? defaults?.agent : args.harness;
     target = await pickDefaultManagedAgentsHost(accountId, clientId, hosts, ctx, harness);
     if (!target) {
       return jsonRpcResult(
@@ -1292,22 +1340,26 @@ async function handleFleetAgentsCreate(
     }
   }
 
+  const cloud = target.kind === CLOUD_HOST_KIND;
+  const choice = creationSettings(args, harness, defaults, cloud);
+  if (choice.error) return jsonRpcResult(rpcId, managedAgentsErrorResult("invalidArgument", choice.error, "never"));
+  const { settings } = choice;
   const forwardedArgs: Record<string, unknown> = { ...args };
   delete forwardedArgs.projectId;
   delete forwardedArgs.supervisor;
   delete forwardedArgs.superviseOn;
   delete forwardedArgs.superviseDelivery;
   delete forwardedArgs.superviseOnce;
-  if (defaults && args.harness === undefined) forwardedArgs.harness = defaults.agent;
-  // An explicit harness or model takes precedence. Never send an identity from one harness to another.
-  const applyModel = defaults?.agent === forwardedArgs.harness && args.model === undefined ? defaults : undefined;
+  forwardedArgs.harness = harness;
+  if (!cloud) delete forwardedArgs.model;
+  delete forwardedArgs.effort;
+  delete forwardedArgs.thinkingLevel;
   if (forwardedSessionId !== undefined) {
     forwardedArgs.sessionId = forwardedSessionId;
   }
-  if (parsedWorkspace.workspace !== undefined) {
-    forwardedArgs.workspace = parsedWorkspace.workspace;
-  } else {
-    delete forwardedArgs.workspace;
+  if (!pinnedHost) {
+    if (parsedWorkspace.workspace !== undefined) forwardedArgs.workspace = parsedWorkspace.workspace;
+    else delete forwardedArgs.workspace;
   }
 
   const response = await executeManagedAgentToolOnHost({
@@ -1320,16 +1372,17 @@ async function handleFleetAgentsCreate(
     clientId,
     access,
     target,
-    fleetHostName: target.name,
+    fleetHostName: pinnedHost ? null : target.name,
     ctx,
   });
 
-  if (!targetProjectId && !validatedSupervisor) return response;
+  if (!targetProjectId && !validatedSupervisor && !settings) return response;
 
   try {
     const payload = (await response.clone().json()) as Record<string, unknown>;
     const result = isRecord(payload.result) ? payload.result : null;
-    if (!result || result.isError === true || !isRecord(result.structuredContent)) return response;
+    if (payload.error || result?.isError === true) return response;
+    if (!result || !isRecord(result.structuredContent)) throw new Error("Missing creation result");
     const sc = result.structuredContent;
     const agent = isRecord(sc.agent) ? sc.agent : null;
     const fleetId = agent && typeof agent.sessionId === "string"
@@ -1340,7 +1393,7 @@ async function handleFleetAgentsCreate(
     const decoded = fleetId ? decodeFleetId(fleetId) : null;
     const rawSessionId = decoded ? decoded.rawId : fleetId;
     if (!rawSessionId) {
-      if (applyModel?.model) throw new Error("Missing session id");
+      if (settings) throw new Error("Missing session id");
       return response;
     }
 
@@ -1359,39 +1412,38 @@ async function handleFleetAgentsCreate(
       }
     }
 
-    if (targetProjectId) {
-      // A replay has already been configured and may now have a different model.
-      // Wait for the same acknowledgement as the web client before returning the new agent.
-      let modelError = false;
-      if (applyModel?.model && typeof sc.created !== "boolean") throw new Error("Missing creation status");
-      if (sc.created === true && applyModel?.model) {
-        const stub = ctx.exports.AxoHostDO.getByName(hostDOName(accountId, target.hostId)) as unknown as McpHostStub;
-        const saved = await stub.command("axo.remote.session.model.set", {
-          target: { hostId: target.hostId, hostGeneration: target.hostGeneration }, sessionId: rawSessionId,
-          model: applyModel.model, ...(applyModel.thinkingLevel && { thinkingLevel: applyModel.thinkingLevel }),
-        }).catch(() => null);
-        modelError = !saved || "error" in saved || !isRecord(saved.result) || saved.result.saved !== true;
-      }
+    // Replays may already have a different model. Only configure fresh sessions.
+    let modelError = false;
+    if (settings && typeof sc.created !== "boolean") throw new Error("Missing creation status");
+    if (settings && sc.created === true) {
+      const stub = ctx.exports.AxoHostDO.getByName(hostDOName(accountId, target.hostId)) as unknown as McpHostStub;
+      const saved = await stub.command("axo.remote.session.model.set", {
+        target: { hostId: target.hostId, hostGeneration: target.hostGeneration }, sessionId: rawSessionId,
+        ...settings,
+      }).catch(() => null);
+      modelError = !saved || "error" in saved || !isRecord(saved.result) || saved.result.saved !== true;
+    }
 
+    if (targetProjectId) {
       const filed = await fileCreatedSessionInProject(projectsCtx, targetProjectId, {
         hostId: target.hostId,
         sessionId: rawSessionId,
       });
-      if (modelError) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
-        `Created ${fleetId} but could not set the project model. Check this session before sending a prompt.`, "never"));
       enriched = filed.filed
         ? { ...enriched, projectId: targetProjectId, projectFiled: true, projectRevision: filed.revision }
         : { ...enriched, projectId: targetProjectId, projectFiled: false, projectError: filed.error };
     }
 
+    if (modelError) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+      `Created ${fleetId} but could not confirm model or effort. Check this session before sending a prompt.`, "never"));
     return jsonRpcResult(rpcId, {
       ...result,
       content: [{ type: "text", text: JSON.stringify(enriched) }],
       structuredContent: enriched,
     });
   } catch {
-    if (applyModel?.model) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
-      "Could not confirm the new session’s project model. Check the session before sending a prompt.", "unknown"));
+    if (settings) return jsonRpcResult(rpcId, managedAgentsErrorResult("agentUnavailable",
+      "Could not confirm the new session’s model or effort. Check the session before sending a prompt.", "unknown"));
     return response;
   }
 }
@@ -2428,15 +2480,14 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
           harness: {
             ...idSchema,
             description: "Use a harness advertised by the target host (agy for Antigravity). " +
-              (profile === "managed-agents" ? "Required."
-                : "Omit for new project agents to use a configured project harness. Otherwise required."),
+              "Required for attaches. New sessions use the project session default or Codex codex/gpt-6.3-astra at medium effort.",
           },
           name: { type: "string", minLength: 1, maxLength: 80 },
           emoji: { type: "string", minLength: 1, maxLength: 16 },
           purpose: agentTextProperty,
           statusText: agentTextProperty,
           sessionId: idSchema,
-          model: { type: "string", minLength: 1 },
+          ...creationSettingsSchema,
           instructions: { type: "string", maxLength: 100_000 },
           workspace: { type: "string", minLength: 1 },
           supervisor: {
@@ -2468,7 +2519,7 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
               }
             : {}),
         },
-        required: profile === "managed-agents" ? ["idempotencyKey", "harness"] : ["idempotencyKey"],
+        required: ["idempotencyKey"],
         additionalProperties: false,
       },
     },
