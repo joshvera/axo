@@ -40,6 +40,18 @@ function payload(outcome: HostCommandOutcome): Record<string, unknown> | null {
   return record(result) && result.isError !== true && record(result.structuredContent) ? result.structuredContent : null;
 }
 
+// Hash the effective request in a fixed order. Keep instructions out of the ledger.
+// The bridge has already normalized qualified session IDs and resolved defaults.
+async function cloudCreateFingerprint(args: Record<string, unknown>, patch: TextPatch): Promise<string> {
+  const request = JSON.stringify({
+    mode: args.sessionId === undefined ? "create" : "attach", sessionId: args.sessionId,
+    harness: args.harness, model: args.model, name: args.name, emoji: args.emoji,
+    instructions: args.instructions, workspace: args.workspace, purpose: patch.purpose, statusText: patch.statusText,
+  });
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(request));
+  return "cloud:" + btoa(String.fromCharCode(...new Uint8Array(digest)));
+}
+
 export class ManagedAgentMetadata {
   static migrate: SchemaStep = sql => {
     sql.exec(`CREATE TABLE IF NOT EXISTS managed_agent_metadata (
@@ -178,6 +190,11 @@ export class ManagedAgentMetadata {
       client, key, model, session).toArray().length === 1;
   }
 
+  private reserveCreation(client: string, key: string, fingerprint: string): void {
+    this.sql.exec("INSERT OR IGNORE INTO managed_agent_creations (client_id, idempotency_key, fingerprint, created_at) VALUES (?, ?, ?, ?)",
+      client, key, fingerprint, Date.now());
+  }
+
   private readonly creates = new Map<string, Promise<void>>();
 
   async call(input: McpInput, online: boolean, forward: (input: McpInput) => Promise<HostCommandOutcome>): Promise<HostCommandOutcome> {
@@ -214,6 +231,7 @@ export class ManagedAgentMetadata {
     let patch: TextPatch = {};
     let creationKey: string | undefined;
     let creationWasReserved = false;
+    let attachmentFingerprint: string | undefined;
     let forwardedArgs = args;
     let forwardedName = name;
     if (name === "agents_update") {
@@ -235,15 +253,21 @@ export class ManagedAgentMetadata {
       const key = z.string().min(8).max(128).regex(/^[A-Za-z0-9_.:-]+$/).safeParse(args.idempotencyKey);
       if (!key.success) return failure(frame, key.error.message);
       creationKey = key.data;
-      const fingerprint = JSON.stringify(patch);
-      this.sql.exec("DELETE FROM managed_agent_creations WHERE created_at <= ?", Date.now() - 24 * 60 * 60_000);
+      const fingerprint = input.cloudCreate ? await cloudCreateFingerprint(args, patch) : JSON.stringify(patch);
+      this.sql.exec("DELETE FROM managed_agent_creations WHERE created_at <= ? AND fingerprint NOT LIKE 'cloud:%'",
+        Date.now() - 24 * 60 * 60_000);
       const prior = this.sql.exec<{ fingerprint: string }>(
         "SELECT fingerprint FROM managed_agent_creations WHERE client_id = ? AND idempotency_key = ?", input.clientId, creationKey).toArray()[0];
-      if (prior && prior.fingerprint !== fingerprint) return failure(frame, "Create metadata differs for this idempotencyKey.", "idempotencyConflict");
+      if (prior && prior.fingerprint !== fingerprint) return failure(frame, "Create request differs for this idempotencyKey.", "idempotencyConflict");
       creationWasReserved = prior !== undefined;
-      // Reserve before awaiting the daemon, including ambiguous failures, just like its create key.
-      this.sql.exec("INSERT OR IGNORE INTO managed_agent_creations (client_id, idempotency_key, fingerprint, created_at) VALUES (?, ?, ?, ?)",
-        input.clientId, creationKey, fingerprint, Date.now());
+      if (input.cloudCreate && args.sessionId !== undefined) {
+        // Attaching only reads an existing session. Keep failed visibility checks from
+        // consuming the key. The per-key queue covers this read through reservation.
+        attachmentFingerprint = fingerprint;
+      } else {
+        // Reserve before allocation, including ambiguous failures.
+        this.reserveCreation(input.clientId, creationKey, fingerprint);
+      }
     }
     if (!online) {
       const local = this.offline(input, frame, name, name === "agents_update" ? { ...args, ...patch } : args);
@@ -252,6 +276,11 @@ export class ManagedAgentMetadata {
     const outcome = await forward({ ...input, frame: { ...frame, params: { ...frame.params, name: forwardedName, arguments: forwardedArgs } } });
     const data = payload(outcome);
     if (!data) return outcome;
+    if (attachmentFingerprint && creationKey) {
+      if (!record(data.agent) || data.agent.sessionId !== args.sessionId || data.created !== false)
+        return failure(frame, "Could not confirm the requested cloud attachment.", "agentUnavailable");
+      this.reserveCreation(input.clientId, creationKey, attachmentFingerprint);
+    }
     if (input.cloudCreate && creationKey && typeof args.model === "string") {
       if (!record(data.agent) || typeof data.agent.id !== "string"
         || !this.cloudModelConfirmed(input.clientId, creationKey, args.model, data.agent.id, data.created)) {
