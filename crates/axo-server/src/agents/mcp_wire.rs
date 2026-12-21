@@ -13,12 +13,9 @@ pub fn server_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-fn managed_agents_capabilities() -> Value {
-    let harnesses: Vec<Value> = axo_protocol::agent::AgentKind::ALL
+fn managed_agents_capabilities(installed: &[axo_agent::AgentKind]) -> Value {
+    let harnesses: Vec<Value> = installed
         .iter()
-        // This list drives automatic routing. Installed-agent discovery cannot
-        // attest to agy account access or HTTP MCP, so require explicit selection.
-        .filter(|kind| **kind != axo_protocol::agent::AgentKind::Agy)
         .map(|kind| {
             let caps = kind.capabilities().deliveries;
             let mut deliveries = Vec::new();
@@ -65,9 +62,9 @@ fn sessions_capabilities() -> Value {
     })
 }
 
-pub fn managed_extensions_block() -> Value {
+pub fn managed_extensions_block(installed: &[axo_agent::AgentKind]) -> Value {
     json!({
-        axo_managed_agents::EXTENSION_ID: managed_agents_capabilities(),
+        axo_managed_agents::EXTENSION_ID: managed_agents_capabilities(installed),
         axo_managed_agents::sessions::SESSIONS_EXTENSION_ID: sessions_capabilities(),
         axo_managed_agents::TASKS_EXTENSION_ID: {},
         "dev.leostera.mcp/timers": {

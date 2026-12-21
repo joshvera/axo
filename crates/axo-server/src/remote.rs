@@ -128,12 +128,9 @@ impl Extension for Remote {
             core,
             "axo.remote.agents.list",
             |core, _: AgentsParams| async move {
-                let agents = crate::agents::list(&core.home)
-                    .await
-                    .into_iter()
-                    .filter(|entry| entry.installed)
-                    .map(|entry| entry.agent)
-                    .collect::<Vec<_>>();
+                let agents =
+                    crate::agents::installed(&core.home, axo_agent::discovery::VERSION_TIMEOUT)
+                        .await;
                 Ok(serde_json::json!({ "agents": agents }))
             },
         );
@@ -507,30 +504,30 @@ async fn handle_remote_mcp(core: &Arc<Core>, principal: &Principal, frame: &Valu
     let method = frame["method"].as_str().unwrap_or_default();
     let params = frame.get("params").cloned().unwrap_or(Value::Null);
     let response = match method {
-        "initialize" => serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": crate::agents::mcp_wire::MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "experimental": crate::agents::mcp_wire::managed_extensions_block(),
-                },
-                "serverInfo": { "name": "axo", "version": crate::agents::mcp_wire::server_version() },
-            }
-        }),
-        "server/discover" => serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": crate::agents::mcp_wire::MCP_PROTOCOL_VERSION_2026,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "extensions": crate::agents::mcp_wire::managed_extensions_block(),
-                },
-                "serverInfo": { "name": "axo", "version": crate::agents::mcp_wire::server_version() },
-            }
-        }),
+        "initialize" | "server/discover" => {
+            use crate::agents::mcp_wire;
+            let (version, key) = if method == "initialize" {
+                (mcp_wire::MCP_PROTOCOL_VERSION, "experimental")
+            } else {
+                (mcp_wire::MCP_PROTOCOL_VERSION_2026, "extensions")
+            };
+            // The Worker allows four seconds including relay transit. Bound each
+            // concurrent version check independently so fast peers still count.
+            const MCP_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+            let installed = crate::agents::installed(&core.home, MCP_VERSION_TIMEOUT).await;
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        (key): mcp_wire::managed_extensions_block(&installed),
+                    },
+                    "serverInfo": { "name": "axo", "version": mcp_wire::server_version() },
+                }
+            })
+        }
         "ping" => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
         "tools/list" => serde_json::json!({
             "jsonrpc": "2.0",
@@ -1165,6 +1162,114 @@ mod tests {
 
     fn target(fixture: &Fixture) -> Value {
         json!({ "hostId": fixture.core.host_id, "hostGeneration": fixture.core.host_generation })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installed_harnesses_drive_remote_discovery() {
+        use axo_agent::{AgentKind, discovery::override_variable};
+        use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+        // Give every kind an explicit path, including missing executables. Never
+        // search the developer's PATH or mutate a parallel test's environment.
+        let Some(root) = std::env::var_os("AXO_TEST_DISCOVERY_ROOT") else {
+            let root = crate::test_support::test_directory("discovery");
+            fs::create_dir_all(&root).unwrap();
+            let mut worker = std::process::Command::new(std::env::current_exe().unwrap());
+            for kind in AgentKind::ALL {
+                worker.env(override_variable(kind), root.join(kind.as_str()));
+            }
+            let status = worker
+                .env("AXO_TEST_DISCOVERY_ROOT", &root)
+                .args([
+                    "--exact",
+                    "remote::tests::installed_harnesses_drive_remote_discovery",
+                    "--nocapture",
+                ])
+                .status()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let install = |kind: AgentKind, command: &str| {
+            let path = root.join(kind.as_str());
+            fs::write(
+                &path,
+                format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 1\n{command}\n"),
+            )
+            .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let fixture = Fixture::new().await;
+        let handler = methods(&fixture);
+        let catalog = async |method: &str| {
+            let reply = tokio::time::timeout(
+                Duration::from_secs(4),
+                as_account(
+                    &handler,
+                    "axo.remote.mcp",
+                    json!({
+                        "target":target(&fixture),"accountId":"test","clientId":"discovery",
+                        "frame":{"jsonrpc":"2.0","id":1,"method":method,"params":{}}
+                    }),
+                ),
+            )
+            .await
+            .expect("MCP discovery exceeded the Worker deadline");
+            let key = if method == "initialize" {
+                "experimental"
+            } else {
+                "extensions"
+            };
+            reply["result"]["response"]["result"]["capabilities"][key]
+                [axo_managed_agents::EXTENSION_ID]["harnesses"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{reply}"))
+                .clone()
+        };
+        let check = async |expected: &[AgentKind]| {
+            let installed = as_account(
+                &handler,
+                "axo.remote.agents.list",
+                json!({"target":target(&fixture)}),
+            )
+            .await;
+            assert_eq!(installed["result"]["agents"], json!(expected));
+            let harnesses = catalog("initialize").await;
+            assert_eq!(harnesses, catalog("server/discover").await);
+            assert_eq!(harnesses.len(), expected.len());
+            for (kind, h) in expected.iter().zip(harnesses) {
+                assert_eq!(h["id"], kind.as_str());
+                let deliveries = h["deliveries"].as_array().unwrap();
+                let caps = kind.capabilities().deliveries;
+                assert!(deliveries.contains(&json!("turn")));
+                assert_eq!(deliveries.contains(&json!("followUp")), caps.follow_up);
+                assert_eq!(deliveries.contains(&json!("interrupt")), caps.interrupt);
+                assert_eq!(deliveries.contains(&json!("steer")), caps.steer);
+            }
+        };
+        check(&[]).await;
+        for (kind, version) in AgentKind::ALL
+            .into_iter()
+            .zip(["1.0.0", "0.170.0", "2.0.20", "2.1.0", "1.6.1"])
+        {
+            install(kind, &format!("echo {version}"));
+        }
+        check(&AgentKind::ALL).await;
+        install(AgentKind::Agy, "echo 1.6.0");
+        install(AgentKind::Codex, "exit 1");
+        check(&[AgentKind::Pi, AgentKind::OpenCode, AgentKind::ClaudeCode]).await;
+        install(AgentKind::Pi, "exec /bin/sleep 30");
+        install(AgentKind::Agy, "echo 1.6.1");
+        let partial = catalog("server/discover").await;
+        assert_eq!(
+            partial
+                .iter()
+                .map(|h| h["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["opencode", "claude-code", "agy"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

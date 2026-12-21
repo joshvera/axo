@@ -417,11 +417,29 @@ impl Extension for ManagedAgents {
 
 /// Every agent, in `AgentKind::ALL`'s order, each looked for at the same time.
 pub(crate) async fn list(home: &std::path::Path) -> Vec<rpc::AgentAvailability> {
+    list_with_timeout(home, discovery::VERSION_TIMEOUT).await
+}
+
+/// Compatible binaries only. Session startup still has to establish access.
+pub(crate) async fn installed(
+    home: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Vec<AgentKind> {
+    list_with_timeout(home, timeout)
+        .await
+        .into_iter()
+        .filter(|entry| entry.installed)
+        .map(|entry| entry.agent)
+        .collect()
+}
+
+async fn list_with_timeout(
+    home: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Vec<rpc::AgentAvailability> {
     let lookups = AgentKind::ALL.map(|kind| {
         let places = SearchPlaces::from_environment(kind, home);
-        tokio::spawn(
-            async move { discovery::discover(kind, &places, discovery::VERSION_TIMEOUT).await },
-        )
+        tokio::spawn(async move { discovery::discover(kind, &places, timeout).await })
     });
     let mut agents = Vec::new();
     for (kind, lookup) in AgentKind::ALL.into_iter().zip(lookups) {
