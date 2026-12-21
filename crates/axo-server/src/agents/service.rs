@@ -681,6 +681,11 @@ pub(crate) async fn create(
                 format!("invalid sessionId: {raw_sid}"),
             )
         })?;
+        if configured {
+            crate::agents::protocols_service::check_session_access(core, principal, target_sid, true)
+                .await
+                .map_err(|_| ManagedError::new(ErrorCode::UnknownAgent, "No such agent."))?;
+        }
         // Verify visibility before attaching compute to an existing durable session log.
         let owner = core
             .store

@@ -74,7 +74,7 @@ fn sha256_hex(input: &[u8]) -> String {
 }
 
 /// Resolves whether `principal` can see (and optionally mutate) `session_id`.
-async fn check_session_access(
+pub(super) async fn check_session_access(
     core: &Core,
     principal: &Principal,
     session_id: SessionId,
