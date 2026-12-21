@@ -68,6 +68,7 @@ pub(crate) struct TranscriptCommandSummary {
     pub(crate) commands: HashMap<String, CommandTurnEvidence>,
     /// CommandIds explicitly cancelled while queued (`axo.command.cancelled` tombstone).
     pub(crate) cancelled: HashSet<String>,
+    failed: HashSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -117,6 +118,12 @@ pub(crate) fn inspect_transcript(
         let entry_type = entry["type"].as_str().unwrap_or_default();
         if entry_type == "custom" {
             let custom_type = entry["customType"].as_str();
+            if custom_type == Some("axo.agy.failed") {
+                if let Some(id) = entry["data"]["commandId"].as_str() {
+                    summary.failed.insert(id.to_ascii_lowercase());
+                }
+                continue;
+            }
             if custom_type == Some("axo.command.cancelled") {
                 if let Some(cmd_id) = entry["data"]["commandId"].as_str() {
                     summary.cancelled.insert(cmd_id.to_ascii_lowercase());
@@ -231,6 +238,14 @@ pub(crate) async fn reconcile_session(
         None => TranscriptCommandSummary::default(),
     };
 
+    let agy = core
+        .catalog
+        .record(session_id)
+        .is_some_and(|r| r.agent == axo_agent::AgentKind::Agy);
+    let ended = matches!(
+        reason,
+        ReconcileReason::PiExited | ReconcileReason::Startup | ReconcileReason::Archived
+    );
     let turn_settled = matches!(
         reason,
         ReconcileReason::TurnEnded
@@ -272,7 +287,43 @@ pub(crate) async fn reconcile_session(
                     any_changed = true;
                 }
             }
-            if current_state == SubmissionState::Running && (turn_settled || ev.followed_by_later_turn)
+            // ACP writes assistant text only after a matching end_turn. A stale
+            // settlement event from the preceding prompt cannot cancel a follow-up.
+            if agy && ev.last_assistant_text.is_none() {
+                let error = if evidence.failed.contains(cmd_key) {
+                    SubmissionError {
+                        code: "incompleteTurn".into(),
+                        message: "agy stopped without a complete text reply".into(),
+                    }
+                } else if ended || ev.followed_by_later_turn {
+                    SubmissionError {
+                        code: "indeterminate".into(),
+                        message: "agy outcome unknown after dispatch. Do not replay.".into(),
+                    }
+                } else {
+                    continue;
+                };
+                let id = sub.id.clone();
+                if let Ok(true) = core
+                    .store
+                    .call(move |db| {
+                        axo_store::transition_submission(
+                            db,
+                            &id,
+                            SubmissionState::Failed,
+                            None,
+                            Some(&error),
+                        )
+                    })
+                    .await
+                {
+                    any_changed = true;
+                    core.submissions.clear_restored_open(&sub.id);
+                }
+                continue;
+            }
+            if current_state == SubmissionState::Running
+                && (agy || turn_settled || ev.followed_by_later_turn)
             {
                 if let Some(reply_text) = &ev.last_assistant_text {
                     let id = sub.id.clone();
@@ -337,7 +388,8 @@ pub(crate) async fn reconcile_session(
             {
                 any_changed = true;
             }
-        } else if reason == ReconcileReason::PiExited {
+        } else if reason == ReconcileReason::PiExited || (agy && reason == ReconcileReason::Startup)
+        {
             let (next, err) = if current_state == SubmissionState::Queued {
                 (SubmissionState::Dropped, None)
             } else {

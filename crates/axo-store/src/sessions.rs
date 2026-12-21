@@ -512,7 +512,7 @@ pub fn read_archived_sessions(database: &Connection) -> io::Result<Vec<ArchivedS
     let mut statement = database
         .prepare(
             "SELECT id, COALESCE(manual_name, name), emoji, initial_pwd, pi_session_file,
-                    last_message_at, archived_at
+                    last_message_at, archived_at, agent
              FROM sessions
              WHERE state = 'archived' AND pi_session_file IS NOT NULL
              ORDER BY archived_at DESC, created_at DESC, rowid DESC
@@ -529,6 +529,7 @@ pub fn read_archived_sessions(database: &Connection) -> io::Result<Vec<ArchivedS
                 pi_session_file: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
                 last_message_at: row.get(5)?,
                 archived_at: row.get(6)?,
+                agent: stored_agent(row.get(7)?)?,
             })
         })
         .map_err(io::Error::other)?

@@ -823,6 +823,20 @@ pub(crate) async fn close(core: &Core, session_id: SessionId) -> io::Result<()> 
         .await
 }
 
+async fn attached_record(
+    existing: SessionHandle,
+    agent: axo_agent::AgentKind,
+) -> io::Result<SessionRecord> {
+    let record = existing.with(|session| session.record()).await?;
+    if record.agent != agent && [record.agent, agent].contains(&axo_agent::AgentKind::Agy) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session already runs a different harness",
+        ));
+    }
+    Ok(record)
+}
+
 /// Attaches live agent + terminal compute to an existing log-only or archived session.
 /// If the session is already open in `core.registry`, returns its current record without restarting.
 pub(crate) async fn attach_compute(
@@ -832,7 +846,7 @@ pub(crate) async fn attach_compute(
     name_override: Option<String>,
 ) -> io::Result<SessionRecord> {
     if let Ok(existing) = handle(core, session_id) {
-        return existing.with(|session| session.record()).await;
+        return attached_record(existing, agent).await;
     }
     let _reopening = Reopening::begin(core, session_id)?;
     let _ = crate::relay_host::restore_transcript(
@@ -847,7 +861,7 @@ pub(crate) async fn attach_compute(
         ));
     }
     if let Ok(existing) = handle(core, session_id) {
-        return existing.with(|session| session.record()).await;
+        return attached_record(existing, agent).await;
     }
     let pane_id = new_uuid_v4()?;
     let split_id = new_uuid_v4()?;

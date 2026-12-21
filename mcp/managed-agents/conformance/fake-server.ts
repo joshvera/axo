@@ -20,8 +20,11 @@ import {
   ERROR_RETRY_BY_CODE,
   EXTENSION_ID,
   LIMITS,
+  SESSION_TOOL_NAMES,
   TOOLS,
   type Agent,
+  type AgentsUpdateInputSchema,
+  type AgentsSessionsInputSchema,
   type Delivery,
   type ErrorCode,
   type ExtensionSettings,
@@ -30,6 +33,7 @@ import {
   type SubmissionState,
   isTerminalSubmissionState,
 } from "../schema/draft/schema.ts";
+import type { z } from "zod";
 import { TASKS_EXTENSION_ID } from "./client.ts";
 
 export interface Principal {
@@ -121,6 +125,7 @@ export class FakeManagedAgentsServer {
       workspaces: settings?.workspaces ?? "path",
       delete: settings?.delete ?? ["archive", "erase"],
       history: settings?.history ?? ["messages"],
+      sessions: settings?.sessions ?? true,
     };
     const bundle = buildJsonSchema() as { $defs: Record<string, Record<string, unknown>> };
     this.jsonSchemaDefs = bundle.$defs;
@@ -275,7 +280,7 @@ export class FakeManagedAgentsServer {
 
     if (method === "tools/list") {
       return {
-        tools: CORE_TOOL_NAMES.map((name) => ({
+        tools: [...CORE_TOOL_NAMES, ...(this.settings.sessions === true ? SESSION_TOOL_NAMES : [])].map((name) => ({
           name,
           description: `Managed agents tool: ${name}`,
           inputSchema: this.jsonSchemaDefs[`${name}.input`],
@@ -370,6 +375,9 @@ export class FakeManagedAgentsServer {
     if (!(name in TOOLS)) {
       throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });
     }
+    if (name === "agents_sessions" && this.settings.sessions !== true) {
+      return toolError("unsupported", "Agent sessions are not supported");
+    }
     const parsed = TOOLS[name as keyof typeof TOOLS].input.safeParse(args);
     if (!parsed.success) {
       throw Object.assign(new Error(`Invalid params: ${parsed.error.message}`), { code: -32602 });
@@ -380,8 +388,12 @@ export class FakeManagedAgentsServer {
         return this.callList(principal, parsed.data as Parameters<typeof this.callList>[1]);
       case "agents_get":
         return this.callGet(principal, parsed.data as { agentId: string });
+      case "agents_sessions":
+        return this.callSessions(principal, parsed.data as z.infer<typeof AgentsSessionsInputSchema>);
       case "agents_create":
         return this.callCreate(principal, parsed.data as Parameters<typeof this.callCreate>[1]);
+      case "agents_update":
+        return this.callUpdate(principal, parsed.data as z.infer<typeof AgentsUpdateInputSchema>);
       case "agents_prompt":
         return this.callPrompt(
           principal,
@@ -440,17 +452,51 @@ export class FakeManagedAgentsServer {
     return toolOk({ agent: { ...stored.agent } });
   }
 
+  private callSessions(principal: Principal, input: z.infer<typeof AgentsSessionsInputSchema>) {
+    const stored = this.findVisible(principal, input.agentId);
+    if (!stored) return toolError("unknownAgent", "No such agent.");
+    // This fake owns one transcript per agent; attachment and branching are not implemented.
+    if (input.cursor !== undefined) {
+      throw Object.assign(new Error("Invalid sessions cursor"), { code: -32602 });
+    }
+    const { agent } = stored;
+    return toolOk({
+      agentId: agent.id,
+      currentSessionId: agent.sessionId,
+      sessions: [{ id: agent.sessionId!, role: "current", createdAt: agent.createdAt, updatedAt: stored.history.at(-1)?.at ?? agent.createdAt }],
+    });
+  }
+
+  private callUpdate(principal: Principal, input: z.infer<typeof AgentsUpdateInputSchema>) {
+    const stored = this.findVisible(principal, input.agentId);
+    if (!stored) return toolError("unknownAgent", "No such agent.");
+
+    if (input.name !== undefined) stored.agent.name = input.name;
+    for (const field of ["purpose", "statusText"] as const) {
+      if (input[field] === null) delete stored.agent[field];
+      else if (input[field] !== undefined) stored.agent[field] = input[field];
+    }
+    stored.agent.updatedAt = this.tick();
+    return toolOk({ agent: { ...stored.agent } });
+  }
+
   private callCreate(
     principal: Principal,
     input: {
       idempotencyKey: string;
       harness: string;
+      sessionId?: string;
       name?: string;
+      purpose?: string;
+      statusText?: string;
       model?: string;
       instructions?: string;
       workspace?: string;
     },
   ) {
+    if (input.sessionId !== undefined) {
+      return toolError("unsupported", "Attaching an existing session is not supported");
+    }
     const harness = this.settings.harnesses.find((h) => h.id === input.harness);
     if (!harness) {
       return toolError("unsupported", `Unsupported harness: ${input.harness}`);
@@ -484,6 +530,8 @@ export class FakeManagedAgentsServer {
     const fingerprint = stableHash({
       harness: input.harness,
       name: input.name ?? null,
+      purpose: input.purpose ?? null,
+      statusText: input.statusText ?? null,
       model: input.model ?? null,
       instructions: input.instructions ?? null,
       workspace: input.workspace ?? null,
@@ -504,7 +552,10 @@ export class FakeManagedAgentsServer {
     const id = this.nextId("agt");
     const agent: Agent = {
       id,
+      ...(this.settings.sessions === true ? { sessionId: this.nextId("ses") } : {}),
       name: input.name ?? id,
+      ...(input.purpose !== undefined ? { purpose: input.purpose } : {}),
+      ...(input.statusText !== undefined ? { statusText: input.statusText } : {}),
       harness: input.harness,
       ...(input.model !== undefined ? { model: input.model } : {}),
       status: "idle",

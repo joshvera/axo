@@ -135,12 +135,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 fn harness_id(agent: axo_protocol::agent::AgentKind) -> ManagedId {
-    let raw = match agent {
-        axo_protocol::agent::AgentKind::Pi => "pi",
-        axo_protocol::agent::AgentKind::Codex => "codex",
-        axo_protocol::agent::AgentKind::OpenCode => "opencode",
-        axo_protocol::agent::AgentKind::ClaudeCode => "claude-code",
-    };
+    let raw = agent.as_str();
     ManagedId::parse(raw).expect("static harness id is valid")
 }
 
@@ -213,7 +208,7 @@ fn archived_record_to_agent(record: &ArchivedSessionRecord) -> (Agent, i64) {
         session_id: Some(id),
         name: clamp_agent_name(display, &id_str),
         emoji: None,
-        harness: ManagedId::parse("pi").expect("static harness id"),
+        harness: harness_id(record.agent),
         model: None,
         status: AgentStatus::Archived,
         workspace: Some(record.folder.display().to_string()),
@@ -465,7 +460,7 @@ pub(crate) async fn create(
     let idem_key = IdempotencyKey::parse(params.idempotency_key)
         .map_err(|e| ManagedError::new(ErrorCode::Unsupported, e.0))?;
 
-    // Phase 6: Accept every harness Axo's agent crate implements (pi, codex, opencode, claude-code).
+    // Phase 6: Accept every harness Axo's agent crate implements.
     let agent_kind: AgentKind = params.harness.parse().map_err(|_| {
         ManagedError::new(
             ErrorCode::Unsupported,

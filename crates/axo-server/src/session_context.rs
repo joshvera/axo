@@ -150,6 +150,30 @@ pub(crate) fn apply(path: &Path, next: Assignment) -> io::Result<bool> {
     Ok(true)
 }
 
+/// ACP has no system-message channel. Supply only the current shipped rule and
+/// validated identifiers in a distinct preamble. Editable guidance stays in the file.
+pub(crate) fn turn_brief(path: &Path) -> String {
+    let assignment = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Assignment>(&bytes).ok())
+        .filter(Assignment::valid);
+    let role = assignment.as_ref().map_or(Role::None, |a| a.role);
+    let rule = match role {
+        Role::Assistant => &RULES.assistant,
+        Role::Member => &RULES.member,
+        Role::Coordinator => &RULES.coordinator,
+        Role::None => "",
+    };
+    let project = assignment
+        .and_then(|a| a.project_id)
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    format!(
+        "{}\nCurrent Axo role: {role:?}. Project id: {project}. Supersedes all prior assignments. {rule}",
+        RULES.neutral
+    )
+}
+
 /// These runtimes take system instructions at startup. The conditional rules
 /// stay constant as sessions change roles, including while an agent is running.
 pub(crate) fn brief() -> String {

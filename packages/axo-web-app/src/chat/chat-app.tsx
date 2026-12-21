@@ -31,6 +31,7 @@ import { assetUploader } from "./assets.ts";
 import { ChatCache } from "./cache.ts";
 import { ElicitationInbox } from "./elicitation-inbox.tsx";
 import { NotificationSettings } from "./notification-settings.tsx";
+import { ProvidersSettings } from "./providers-settings.tsx";
 
 const apiBaseUrl = resolveApiBaseUrl(
   import.meta.env.VITE_AXO_API_BASE_URL,
@@ -153,7 +154,7 @@ function useChatRoute(workbench: ChatWorkbench, basePath: string, pageOpen: bool
 }
 
 /** The signed-in app: chats with Axo on your Macs, as on the phone. */
-export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, appsUrl, basePath = "/app" }: {
+export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, appsUrl, providersUrl, basePath = "/app" }: {
   /** Supplied only after authentication. Never infer cache ownership from a profile or URL. */
   accountId?: string;
   profile?: AccountProfile;
@@ -164,6 +165,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   pairingUrl?: string;
   /** The account's apps API; no Apps page without it. */
   appsUrl?: string;
+  /** Account-owned Cloud Ask Axo credentials and defaults, separate from host models. */
+  providersUrl?: string;
   /** The app's own path: chats are at `<basePath>/<hostId>/<sessionId>`. */
   basePath?: string;
 }) {
@@ -187,8 +190,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   // Settings › Apps is a page with its own URL. A sign-in comes back to an app's page (or, from
   // before, to `<base>/apps`) with how it went in the query, which is then dropped.
   const [settings, setSettings] = useState<SettingsRoute | null>(() => {
-    if (!appsUrl) return null;
     const route = parseSettingsRoute(basePath, window.location.pathname);
+    if (route?.kind === "providers" ? !providersUrl : !appsUrl) return null;
     return route && window.location.pathname.replace(/\/+$/, "") === `${basePath}/apps` ? signInPage(window.location.search) : route;
   });
   const [settingsNotice] = useState(() => (settings ? signInNotice(window.location.search) : null));
@@ -202,6 +205,12 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     voiceBlocked.current = !!(directory || sheet || settings || action || (!wide && layer !== "conversation"));
   });
   const assistantOpen = workbench.isAssistant;
+  const assistantModelScope = workbench.selection?.kind === "chat" ? workbench.selection.sessionId : workbench.draftCatalogScope;
+  useEffect(() => {
+    if (!assistantOpen || settings || workbench.link !== "connected" || !workbench.assistantReady) return;
+    if (workbench.selection?.kind === "chat") void workbench.loadModels(workbench.selection.sessionId);
+    else void workbench.loadDraftModels();
+  }, [workbench, assistantOpen, assistantModelScope, settings, workbench.link, workbench.assistantReady]);
   useEffect(() => {
     if (assistantOpen) return installAssistantVoice(workbench, basePath,
       () => voiceBlocked.current || !!dictation?.voice.isBusy);
@@ -209,7 +218,8 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
   useEffect(() => {
     const onPopState = () => {
       const { pathname } = window.location;
-      const settings = appsUrl ? parseSettingsRoute(basePath, pathname) : null;
+      const route = parseSettingsRoute(basePath, pathname);
+      const settings = (route?.kind === "providers" ? providersUrl : appsUrl) ? route : null;
       const directory = parseDirectory(basePath, pathname);
       // Restore the destination before closing a directory can write the previous chat into its URL.
       if (!settings && !directory) followChat(parseRoute(basePath, pathname));
@@ -221,7 +231,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [basePath, appsUrl, followChat]);
+  }, [basePath, appsUrl, providersUrl, followChat]);
   const openSettings = useCallback((route: SettingsRoute) => {
     window.history.pushState(null, "", settingsPath(basePath, route));
     setDirectory(null);
@@ -414,7 +424,18 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
           />
         </div>
         <InspectInstructions.Provider value={inspectInstructions}>
-        <div className="layer layer-conversation" inert={!wide && layer !== "conversation"}>
+        <div className="layer layer-conversation" inert={!wide && layer !== "conversation"} style={{ display: "flex", flexDirection: "column" }}>
+          {!directory && workbench.assistantNeedsProvider ? (
+            <div className="chat-failure" role="status" aria-label="Connect a provider" style={{ margin: "8px 10px", flexShrink: 0 }}>
+              <span>Connect a provider to chat with Axo. No computer needs to be online.</span>
+              <a className="link" href={settingsPath(basePath, { kind: "providers" })}
+                onClick={event => {
+                  if (!providersUrl || !followInApp(event.nativeEvent)) return;
+                  event.preventDefault(); openSettings({ kind: "providers" });
+                }}>Settings → Providers</a>
+            </div>
+          ) : null}
+          <div style={{ flex: 1, minHeight: 0 }}>
           {directory?.kind === "projects" ? (
             <ProjectsPage {...pageProps} key={directory.id} route={directory}
               conversation={<Conversation {...chatProps} coordinator />}
@@ -426,6 +447,7 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
               <Conversation {...chatProps} />
             </ProjectWorkspace>
           )}
+          </div>
         </div>
         </InspectInstructions.Provider>
         {!wide && layer === "chats" ? (
@@ -450,12 +472,14 @@ export function ChatApp({ accountId, profile, backend, onSignOut, pairingUrl, ap
         <SettingsSheet section={sheet} onSection={setSheet} profile={profile} appearance={appearance} onAppearance={setAppearance}
           onClose={() => setSheet(null)}
           onSignOut={onSignOut ? () => { workbench.forgetCache(); onSignOut(); } : undefined}
-          onApps={appsUrl ? () => { setSheet(null); openApps(); } : undefined}>
+          onApps={appsUrl ? () => { setSheet(null); openApps(); } : undefined}
+          onProviders={providersUrl ? () => { setSheet(null); openSettings({ kind: "providers" }); } : undefined}>
           <MachineSettings workbench={workbench} onOpen={openMac} onPair={pairMac} />
         </SettingsSheet>
       ) : null}
       {sheet === "pair" && pairingUrl ? <PairMacSheet workbench={workbench} pairingUrl={pairingUrl} onClose={handleOpenMachines} /> : null}
-      {settings && appsUrl ? (
+      {settings?.kind === "providers" && providersUrl ? <ProvidersSettings url={providersUrl} onClose={closeSettings} /> : null}
+      {settings && settings.kind !== "providers" && appsUrl ? (
         <AppsSettings appsUrl={appsUrl} route={settings} initialNotice={settingsNotice} onNavigate={openSettings} onClose={closeSettings} hrefOf={(route) => settingsPath(basePath, route)} />
       ) : null}
     </main>
@@ -935,7 +959,7 @@ function ChatActionDialog({ workbench, action, onClose }: {
   );
 }
 
-function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onSignOut, onApps, children }: {
+function SettingsSheet({ section, onSection, profile, appearance, onAppearance, onClose, onSignOut, onApps, onProviders, children }: {
   section: SettingsSection;
   onSection: (section: SettingsSection) => void;
   profile?: AccountProfile;
@@ -944,6 +968,7 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
   onClose: () => void;
   onSignOut?: () => void;
   onApps?: () => void;
+  onProviders?: () => void;
   children: ReactNode;
 }) {
   const dialog = useModalDialog();
@@ -961,6 +986,9 @@ function SettingsSheet({ section, onSection, profile, appearance, onAppearance, 
               <Icon name={icon} size={17} />{title}
             </button>
           ))}
+          {onProviders ? (
+            <button onClick={onProviders}><Icon name="cloud" size={17} />Providers<span className="spacer" /><Icon name="chevronRight" size={14} /></button>
+          ) : null}
           {onApps ? (
             <button onClick={onApps}><Icon name="apps" size={17} />Apps<span className="spacer" /><Icon name="chevronRight" size={14} /></button>
           ) : null}

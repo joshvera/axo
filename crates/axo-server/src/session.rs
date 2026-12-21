@@ -49,6 +49,10 @@ pub(crate) enum Message {
         shell_id: ShellId,
         runtime_id: RuntimeId,
     },
+    AgyExited {
+        runtime_id: RuntimeId,
+        result: io::Result<()>,
+    },
     /// The Pi's link said something.
     Link {
         runtime_id: RuntimeId,
@@ -226,9 +230,20 @@ impl Session {
                 shell_id,
                 runtime_id,
             } => self.pane_exited(shell_id, runtime_id).await,
+            Message::AgyExited { runtime_id, result } => {
+                if self.pi_is_current(runtime_id) {
+                    if let Err(error) = result {
+                        log::warn!(
+                            "event=session.agy_exit session_id={} error={error}",
+                            self.id
+                        );
+                    }
+                    self.agy_exited().await;
+                }
+            }
             Message::Link { runtime_id, event } => self.link_event(runtime_id, event).await,
             Message::Launched { attempt, result } => self.launched(attempt, result).await,
-            Message::KillPi { runtime_id } => self.kill_pi(runtime_id),
+            Message::KillPi { runtime_id } => self.kill_pi(runtime_id).await,
         }
     }
 
@@ -417,13 +432,17 @@ impl Session {
         if let Some(pi) = &self.pi
             && !self.panes.contains_key(&pi.shell_id)
         {
-            shells.push(record::idle_pi_record(
+            let mut shell = record::idle_pi_record(
                 pi.shell_id,
                 Some(pi.pane_id.clone()),
                 self.row.folder.clone(),
                 pi.is_dormant(),
                 attach,
-            ));
+            );
+            if self.row.agent == axo_agent::AgentKind::Agy && pi.phase() != PiPhase::Absent {
+                shell.availability = axo_protocol::Availability::Available;
+            }
+            shells.push(shell);
         }
         shells.sort_by_key(|shell| shell.id.get());
         let status = record::status(&shells, self.pi.as_ref().and_then(Pi::status));
@@ -457,7 +476,10 @@ impl Session {
         }
         let record = self.record();
         let (phase, recoverable) = self.pi.as_ref().map_or((PiPhase::Absent, false), |pi| {
-            (pi.phase(), pi.recovery_candidate())
+            (
+                pi.phase(),
+                self.row.agent != axo_agent::AgentKind::Agy && pi.recovery_candidate(),
+            )
         });
         self.core.catalog.put(
             Entry {
@@ -495,6 +517,17 @@ impl Session {
             log::warn!("event=session.archive_failed session_id={id} reason={error}");
         }
         let announced = !self.quiet;
+        if self.row.agent == axo_agent::AgentKind::Agy
+            && let Some(pi) = &mut self.pi
+        {
+            pi.shutdown_agy().await;
+            crate::agents::tracker::reconcile_session(
+                &self.core,
+                id,
+                crate::agents::tracker::ReconcileReason::Archived,
+            )
+            .await;
+        }
         self.end();
         log::info!("event=session.closed session_id={id} reason={reason}");
         if announced {
@@ -529,6 +562,7 @@ impl Session {
         self.closed.store(true, Ordering::Release);
         self.core.questions.close_session(self.core.as_ref(), self.id);
         if let Some(pi) = &mut self.pi {
+            pi.shutdown_agy().await;
             pi.let_go();
         }
         self.terminals.clear();

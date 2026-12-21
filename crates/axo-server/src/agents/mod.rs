@@ -478,3 +478,6 @@ mod tests {
         assert_eq!(wire["capabilities"]["deliveries"]["followUp"], true);
     }
 }
+
+#[cfg(test)]
+mod agy;

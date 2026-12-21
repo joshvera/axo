@@ -246,7 +246,7 @@ pub static OPERATIONS: &[Operation] = &[
                 "agent",
                 ValueKind::Text,
                 false,
-                "pi (default), codex, opencode or claude-code"
+                "pi (default), codex, opencode, claude-code or agy"
             )
         ]
     ),

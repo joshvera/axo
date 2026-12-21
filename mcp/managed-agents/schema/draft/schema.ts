@@ -18,6 +18,10 @@ export const LIMITS = {
   keyMaxLength: 128,
   nameMinLength: 1,
   nameMaxLength: 80,
+  purposeMinLength: 1,
+  purposeMaxLength: 200,
+  statusTextMinLength: 1,
+  statusTextMaxLength: 200,
   textMinLength: 1,
   textMaxLength: 100_000,
   instructionsMaxLength: 100_000,
@@ -50,6 +54,20 @@ export const AgentNameSchema = z
   .string()
   .min(LIMITS.nameMinLength)
   .max(LIMITS.nameMaxLength);
+
+export const AgentPurposeSchema = z
+  .string()
+  .trim()
+  .min(LIMITS.purposeMinLength)
+  .max(LIMITS.purposeMaxLength)
+  .regex(/\S/, "must contain non-whitespace text");
+
+export const AgentStatusTextSchema = z
+  .string()
+  .trim()
+  .min(LIMITS.statusTextMinLength)
+  .max(LIMITS.statusTextMaxLength)
+  .regex(/\S/, "must contain non-whitespace text");
 
 export const TimestampSchema = z.iso.datetime();
 
@@ -86,6 +104,7 @@ export const ExtensionSettingsSchema = z
     history: z.array(z.string().min(1)).min(1),
     offlineQueue: z.boolean().optional(),
     supervision: z.boolean().optional(),
+    sessions: z.boolean().optional(),
   })
   .refine((settings) => settings.history.includes("messages"), {
     message: 'history must include "messages"',
@@ -107,7 +126,10 @@ export type AgentStatus = z.infer<typeof AgentStatusSchema>;
 
 export const AgentSchema = z.object({
   id: IdSchema,
+  sessionId: IdSchema.optional(),
   name: AgentNameSchema,
+  purpose: AgentPurposeSchema.optional(),
+  statusText: AgentStatusTextSchema.optional(),
   harness: IdSchema,
   model: z.string().min(1).optional(),
   status: AgentStatusSchema,
@@ -118,6 +140,18 @@ export const AgentSchema = z.object({
   _meta: MetaSchema.optional(),
 });
 export type Agent = z.infer<typeof AgentSchema>;
+
+export const AgentSessionRoleSchema = z.enum(["current", "branch", "previous", "archived"]);
+export type AgentSessionRole = z.infer<typeof AgentSessionRoleSchema>;
+
+export const AgentSessionLinkSchema = z.object({
+  id: IdSchema,
+  role: AgentSessionRoleSchema,
+  parentSessionId: IdSchema.optional(),
+  createdAt: TimestampSchema.optional(),
+  updatedAt: TimestampSchema.optional(),
+});
+export type AgentSessionLink = z.infer<typeof AgentSessionLinkSchema>;
 
 export const SubmissionStateSchema = z.enum([
   "queued",
@@ -286,10 +320,25 @@ export const AgentsGetOutputSchema = z.object({
   agent: AgentSchema,
 });
 
+export const AgentsSessionsInputSchema = z.strictObject({
+  agentId: IdSchema,
+  limit: z.number().int().min(1).max(LIMITS.listLimitMax).optional(),
+  cursor: z.string().min(1).optional(),
+});
+export const AgentsSessionsOutputSchema = z.object({
+  agentId: IdSchema,
+  currentSessionId: IdSchema.optional(),
+  sessions: z.array(AgentSessionLinkSchema),
+  nextCursor: z.string().min(1).optional(),
+});
+
 export const AgentsCreateInputSchema = z.object({
   idempotencyKey: KeySchema,
   harness: IdSchema,
+  sessionId: IdSchema.optional(),
   name: AgentNameSchema.optional(),
+  purpose: AgentPurposeSchema.optional(),
+  statusText: AgentStatusTextSchema.optional(),
   model: z.string().min(1).optional(),
   instructions: z.string().max(LIMITS.instructionsMaxLength).optional(),
   workspace: z.string().min(1).optional(),
@@ -302,6 +351,32 @@ export const AgentsCreateOutputSchema = z.object({
   agent: AgentSchema,
   created: z.boolean(),
   supervision: SupervisionSchema.optional(),
+});
+
+export const AgentsUpdateInputSchema = z
+  .strictObject({
+    agentId: IdSchema,
+    name: AgentNameSchema.optional(),
+    purpose: AgentPurposeSchema.nullable().optional(),
+    statusText: AgentStatusTextSchema.nullable().optional(),
+  })
+  .refine(
+    (input) =>
+      input.name !== undefined ||
+      input.purpose !== undefined ||
+      input.statusText !== undefined,
+    { message: "provide at least one of name, purpose, or statusText" },
+  )
+  .meta({
+    // Zod refinements do not otherwise appear in JSON Schema / tools/list.
+    anyOf: [
+      { required: ["name"] },
+      { required: ["purpose"] },
+      { required: ["statusText"] },
+    ],
+  });
+export const AgentsUpdateOutputSchema = z.object({
+  agent: AgentSchema,
 });
 
 export const AgentsPromptInputSchema = z.object({
@@ -413,10 +488,24 @@ export const TOOLS = {
     readOnly: true,
     destructive: false,
   },
+  agents_sessions: {
+    name: "agents_sessions",
+    input: AgentsSessionsInputSchema,
+    output: AgentsSessionsOutputSchema,
+    readOnly: true,
+    destructive: false,
+  },
   agents_create: {
     name: "agents_create",
     input: AgentsCreateInputSchema,
     output: AgentsCreateOutputSchema,
+    readOnly: false,
+    destructive: false,
+  },
+  agents_update: {
+    name: "agents_update",
+    input: AgentsUpdateInputSchema,
+    output: AgentsUpdateOutputSchema,
     readOnly: false,
     destructive: false,
   },
@@ -482,12 +571,15 @@ export const CORE_TOOL_NAMES = [
   "agents_list",
   "agents_get",
   "agents_create",
+  "agents_update",
   "agents_prompt",
   "agents_submission",
   "agents_history",
   "agents_cancel",
   "agents_delete",
 ] as const;
+
+export const SESSION_TOOL_NAMES = ["agents_sessions"] as const;
 
 export const SUPERVISION_TOOL_NAMES = [
   "agents_supervise",
@@ -512,7 +604,7 @@ function toDef(schema: z.ZodType): Record<string, unknown> {
 
 /**
  * Generates the deterministic JSON Schema 2020-12 document describing
- * capabilities, core objects, errors, and all 8 tool input/output schemas.
+ * capabilities, core objects, errors, and all tool input/output schemas.
  */
 export function buildJsonSchema(): Record<string, unknown> {
   const defs: Record<string, unknown> = {
@@ -534,6 +626,7 @@ export function buildJsonSchema(): Record<string, unknown> {
           history: z.array(z.string().min(1)).min(1),
           offlineQueue: z.boolean().optional(),
           supervision: z.boolean().optional(),
+          sessions: z.boolean().optional(),
         }),
       ),
       properties: {
@@ -547,6 +640,7 @@ export function buildJsonSchema(): Record<string, unknown> {
               history: z.array(z.string().min(1)).min(1),
               offlineQueue: z.boolean().optional(),
               supervision: z.boolean().optional(),
+              sessions: z.boolean().optional(),
             }),
           ).properties as Record<string, unknown>
         ),
@@ -558,8 +652,12 @@ export function buildJsonSchema(): Record<string, unknown> {
         },
       },
     },
+    AgentPurpose: toDef(AgentPurposeSchema),
+    AgentStatusText: toDef(AgentStatusTextSchema),
     AgentStatus: toDef(AgentStatusSchema),
     Agent: toDef(AgentSchema),
+    AgentSessionRole: toDef(AgentSessionRoleSchema),
+    AgentSessionLink: toDef(AgentSessionLinkSchema),
     SubmissionState: toDef(SubmissionStateSchema),
     Submission: toDef(SubmissionSchema),
     HistoryItemKind: toDef(HistoryItemKindSchema),

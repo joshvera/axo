@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { uuid } from "./identity.ts";
 import { piModelRefSchema, thinkingLevelSchema } from "./pi.ts";
-import { agentKindSchema, sessionIdSchema } from "./v1.ts";
+import { agentKindSchema, sessionIdSchema, supportsDraftModel } from "./v1.ts";
 
 /** Account-level routing. A project may contain sessions from several computers. */
 export const PROJECTS_METHOD = "axo.client.projects.v4";
@@ -38,7 +38,7 @@ const projectModelSchema = z.object({
   agent: agentKindSchema,
   model: piModelRefSchema.pick({ provider: true, id: true }).optional(),
   thinkingLevel: thinkingLevelSchema.optional(),
-}).strict().refine(choice => choice.model ? choice.agent !== "claude-code" : !choice.thinkingLevel);
+}).strict().refine(choice => choice.model ? supportsDraftModel(choice.agent) : !choice.thinkingLevel);
 export type ProjectModel = z.infer<typeof projectModelSchema>;
 
 const metadata = {

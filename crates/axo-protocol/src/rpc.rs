@@ -1116,6 +1116,8 @@ pub struct SessionCatalog {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchivedSessionRecord {
+    #[serde(default, skip_serializing_if = "crate::agent::AgentKind::is_pi")]
+    pub agent: crate::agent::AgentKind,
     pub id: SessionId,
     pub name: String,
     pub emoji: Option<String>,

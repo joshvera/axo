@@ -18,14 +18,16 @@ pub enum AgentKind {
     Codex,
     OpenCode,
     ClaudeCode,
+    Agy,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 4] = [
+    pub const ALL: [AgentKind; 5] = [
         AgentKind::Pi,
         AgentKind::Codex,
         AgentKind::OpenCode,
         AgentKind::ClaudeCode,
+        AgentKind::Agy,
     ];
 
     /// For `skip_serializing_if`: Pi is what an unsaid agent means.
@@ -39,6 +41,7 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::OpenCode => "opencode",
             AgentKind::ClaudeCode => "claude-code",
+            AgentKind::Agy => "agy",
         }
     }
 
@@ -88,6 +91,21 @@ impl AgentKind {
                 slash_commands: false,
                 streaming: true,
             },
+            AgentKind::Agy => Capabilities {
+                deliveries: Deliveries {
+                    steer: false,
+                    follow_up: true,
+                    interrupt: false,
+                },
+                // ACP can cancel by command id, but cannot target arbitrary transcript entries.
+                stop: false,
+                resume_turn: false,
+                models: true,
+                thinking_levels: true,
+                images: false,
+                slash_commands: false,
+                streaming: true,
+            },
             // Prompts are typed into its terminal: no steering, no model switch from a client.
             AgentKind::ClaudeCode => Capabilities {
                 deliveries: Deliveries {
@@ -121,7 +139,7 @@ impl fmt::Display for UnknownAgent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "unknown agent {:?}: expected pi, codex, opencode or claude-code",
+            "unknown agent {:?}: expected pi, codex, opencode, claude-code or agy",
             self.0
         )
     }
@@ -194,7 +212,7 @@ mod tests {
     #[test]
     fn every_kind_is_named_as_atxf_names_it_and_parses_back() {
         let names: Vec<_> = AgentKind::ALL.iter().map(|kind| kind.as_str()).collect();
-        assert_eq!(names, ["pi", "codex", "opencode", "claude-code"]);
+        assert_eq!(names, ["pi", "codex", "opencode", "claude-code", "agy"]);
         for kind in AgentKind::ALL {
             assert_eq!(kind.as_str().parse::<AgentKind>(), Ok(kind));
             let json = serde_json::to_value(kind).unwrap();
@@ -222,11 +240,11 @@ mod tests {
     }
 
     #[test]
-    fn only_pi_continues_without_a_message_and_every_agent_can_be_stopped() {
+    fn resume_stop_and_follow_up_support() {
         for kind in AgentKind::ALL {
             let capabilities = kind.capabilities();
             assert_eq!(capabilities.resume_turn, kind == AgentKind::Pi, "{kind}");
-            assert!(capabilities.stop, "{kind}");
+            assert_eq!(capabilities.stop, kind != AgentKind::Agy, "{kind}");
             assert!(capabilities.deliveries.follow_up, "{kind}");
         }
     }

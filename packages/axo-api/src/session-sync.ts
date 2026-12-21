@@ -13,7 +13,7 @@ import { z } from "zod";
 import { uuid } from "./identity.ts";
 import { PI3_FORMAT } from "./pi3.ts";
 import { piRuntimeSchema } from "./pi.ts";
-import { hostModelSchema } from "./v1.ts";
+import { agentKindSchema, hostModelSchema } from "./v1.ts";
 
 export const SYNC = {
   /** Records and bytes of lines in one append batch. */
@@ -82,15 +82,17 @@ export const workspaceStateSchema = z.object({
 }).strict();
 export type WorkspaceState = z.infer<typeof workspaceStateSchema>;
 
-/** What a client lists a Session by. The host owns it and raises its version on every change. */
+/** What a client lists a Session by. The host versions its fields; purpose/statusText are cloud-owned overlays. */
 export const sessionMetadataSchema = z.object({
   name: z.string().min(1).max(80).nullable(),
   emoji: emoji.nullable(),
+  purpose: z.string().trim().min(1).max(200).optional(),
+  statusText: z.string().trim().min(1).max(200).optional(),
   /** The last component of the Session's folder (RFD0038). */
   folderName: z.string().min(1).max(255).nullable(),
   hasAgent: z.boolean(),
   /** Actual adapter reported by the owning host; unknown on older metadata. */
-  agent: z.enum(["pi", "codex", "opencode", "claude-code"]).optional(),
+  agent: agentKindSchema.optional(),
   /** Unix seconds. */
   createdAt: unixSeconds.nullable(),
   /** Unix seconds of the latest completed user or assistant message. */

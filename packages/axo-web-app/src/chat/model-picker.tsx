@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import type { PiModel, ProjectModel, ThinkingLevel } from "@axo/protocol";
+import { supportsDraftModel, type PiModel, type ProjectModel, type ThinkingLevel } from "@axo/protocol";
 import { Icon } from "./icons.tsx";
 import { levelName, levelsOf, matchingModels, modelsByProvider } from "./pi-controls.ts";
+import { cloudProviderName, hasConnectedCloudModels, isAutoModel, orderedCloudModels } from "./providers.ts";
 import type { ChatWorkbench, Host, Loadable, Session } from "./workbench.ts";
 
 type Choice = { kind: "model"; model: PiModel } | { kind: "thinking"; level: ThinkingLevel };
@@ -39,10 +40,14 @@ export function ModelPicker({ workbench, session, disabled, project }: {
   };
   const models = state?.kind === "loaded" ? state.items : [];
   const draft = session || project ? undefined : workbench.draftModelChoice;
-  const catalogOnly = !session && !project && workbench.newChatAgent === "claude-code";
+  const catalogOnly = !session && !project && !supportsDraftModel(workbench.newChatAgent);
   const current = session?.pi?.model ?? draft?.model ?? project?.value.model;
-  const label = project && current ? current.provider + "/" + current.id : draft?.model.name ?? session?.pi?.model?.name ?? (session ? "Model" : "Host default");
-  const groups = useMemo(() => modelsByProvider(matchingModels(models, query)), [models, query]);
+  const cloud = (project?.host ?? workbench.openHost)?.hostKind === "cloud";
+  const actual = session?.pi?.actualModel;
+  const autoLabel = actual ? `Auto · ${cloudProviderName(actual.provider)} · ${actual.accountLabel ?? actual.accountId} · ${actual.id}` : "Auto";
+  const projectLabel = current ? cloud ? models.find(model => model.provider === current.provider && model.id === current.id)?.name ?? `${cloudProviderName(current.provider)} · ${current.id}` : current.provider + "/" + current.id : "";
+  const label = current && isAutoModel(current) ? autoLabel : project && current ? projectLabel : draft?.model.name ?? session?.pi?.model?.name ?? (cloud ? "Cloud default" : session ? "Model" : "Host default");
+  const groups = useMemo(() => modelsByProvider(matchingModels(cloud ? orderedCloudModels(models) : models, query)), [models, query, cloud]);
   const choices = groups.flatMap(group => group.models);
   const active = Math.min(highlighted, Math.max(0, choices.length - 1));
   const levels = project ? models.find(m => m.provider === current?.provider && m.id === current.id)?.thinkingLevels ?? []
@@ -152,7 +157,7 @@ export function ModelPicker({ workbench, session, disabled, project }: {
   return (
     <div className="model-picker" ref={root}>
       <button type="button" className="model-picker-button" disabled={disabled}
-        aria-haspopup="dialog" aria-expanded={open && page === "models"} aria-label={`Model: ${label}`} title={project ? label : "Choose model"}
+        aria-haspopup="dialog" aria-expanded={open && page === "models"} aria-label={`Model: ${label}`} title={current && isAutoModel(current) && actual ? `${cloudProviderName(actual.provider)} · ${actual.accountLabel ?? actual.accountId} · ${actual.id}${actual.thinking ? ` · ${levelName(actual.thinking)}` : ""}` : project ? label : "Choose model"}
         onClick={event => {
           trigger.current = event.currentTarget;
           setPage("models"); setQuery(""); setError(null); void loadModels();
@@ -204,15 +209,16 @@ export function ModelPicker({ workbench, session, disabled, project }: {
                   autoComplete="off" autoCapitalize="off" spellCheck={false} maxLength={128} value={query}
                   onChange={event => { setQuery(event.target.value); setHighlighted(0); }} onKeyDown={searchKeys} />
               </div>
-              {catalogOnly ? <p className="menu-note">Claude Code’s advertised models. Choose the model in Claude Code.</p> : null}
+              {catalogOnly ? <p className="menu-note">Choose the model in the agent’s own settings.</p> : null}
               {!session && !catalogOnly ? <button type="button" className="model-setting-row" onClick={() => {
                 if (project) project.onChange({ agent: project.value.agent });
                 if (project || workbench.chooseDraftModel(scope)) setOpen(false);
-              }}>Use host default</button> : null}
+              }}>{cloud ? "Use cloud default" : "Use host default"}</button> : null}
               <div className="model-results" role="listbox" aria-label="Models" id={listId}>
+                {state?.kind === "loaded" && cloud && !hasConnectedCloudModels(models) ? <p className="menu-note">Connect a provider in Settings → Providers to use Auto.</p> : null}
                 {state?.kind === "loaded" ? groups.length ? groups.map(group => (
-                  <div key={group.provider} role="group" aria-label={group.provider}>
-                    <p className="menu-section">{group.provider}</p>
+                  <div key={group.provider} role="group" aria-label={cloud ? group.models[0]?.providerLabel ?? cloudProviderName(group.provider) : group.provider}>
+                    <p className="menu-section">{cloud ? group.models[0]?.providerLabel ?? cloudProviderName(group.provider) : group.provider}</p>
                     {group.models.map(model => {
                       const index = choices.indexOf(model);
                       const selected = current?.provider === model.provider && current.id === model.id;
@@ -221,12 +227,12 @@ export function ModelPicker({ workbench, session, disabled, project }: {
                           disabled={Boolean(pending) || catalogOnly} className={index === active ? "host-menu-item highlighted" : "host-menu-item"}
                           onPointerDown={event => event.preventDefault()} onPointerEnter={() => setHighlighted(index)} onClick={() => chooseModel(model)}>
                           <span className="menu-check">{selected ? <Icon name="check" size={14} /> : null}</span>
-                          <span className="host-picker-label">{model.name}<small className="model-id">{model.id}</small></span>
+                          <span className="host-picker-label">{isAutoModel(model) ? "Auto" : model.name}<small className="model-id">{isAutoModel(model) ? "Primary, then your fallback order" : model.id}</small></span>
                         </button>
                       );
                     })}
                   </div>
-                )) : <p className="menu-note">No models match “{query}”.</p>
+                )) : <p className="menu-note">{cloud && !models.length ? "Connect a provider in Settings → Providers to see its models." : `No models match “${query}”.`}</p>
                   : <CatalogStatus state={state} retry={() => void loadModels()} />}
                 {project && thinking && <button type="button" className="model-setting-row" onClick={() => {
                   project.onChange({ agent: project.value.agent, model: project.value.model });

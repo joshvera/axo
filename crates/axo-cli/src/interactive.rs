@@ -1018,6 +1018,7 @@ fn osc_for_session(record: &SessionRecord) -> Vec<u8> {
         AgentKind::Codex => format!("codex · {label}"),
         AgentKind::OpenCode => format!("opencode · {label}"),
         AgentKind::ClaudeCode => format!("claude · {label}"),
+        AgentKind::Agy => format!("agy · {label}"),
     };
     let title = match record
         .emoji
@@ -1033,6 +1034,7 @@ fn osc_for_session(record: &SessionRecord) -> Vec<u8> {
         AgentKind::Codex => "codex",
         AgentKind::OpenCode => "opencode",
         AgentKind::ClaudeCode => "claude",
+        AgentKind::Agy => "agy",
     };
     let program_status = match record.status {
         SessionStatus::Starting | SessionStatus::Working => {
@@ -1092,6 +1094,11 @@ mod tests {
             "\x1b]0;π - mq-opt\x07\x1b]9;4;3;0\x07\x1b]7501;state=working:app=pi\x1b\\"
         );
         record.status = SessionStatus::Ready;
+        record.agent = AgentKind::Agy;
+        assert_eq!(
+            String::from_utf8(osc_for_session(&record)).unwrap(),
+            "\x1b]0;agy · mq-opt\x07\x1b]9;4;0;0\x07\x1b]7501;state=idle:app=agy\x1b\\"
+        );
         record.agent = AgentKind::Codex;
         assert_eq!(
             String::from_utf8(osc_for_session(&record)).unwrap(),

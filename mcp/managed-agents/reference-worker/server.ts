@@ -14,6 +14,9 @@ const PROTOCOL_2026 = "2026-07-28";
 const MAX_WAIT_MS = 30_000;
 const MAX_QUEUE_CAPACITY = 16;
 const MAX_TEXT_LEN = 100_000;
+const MAX_METADATA_LEN = 200;
+const ID_SCHEMA = { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" };
+const METADATA_TEXT_SCHEMA = { type: "string", minLength: 1, maxLength: MAX_METADATA_LEN, pattern: "\\S" };
 
 export type AgentStatus =
   | "starting"
@@ -43,7 +46,10 @@ export interface CallerIdentity {
 
 export interface AgentWire {
   id: string;
+  sessionId?: string;
   name: string;
+  purpose?: string;
+  statusText?: string;
   harness: string;
   status: AgentStatus;
   workspace?: string;
@@ -80,8 +86,11 @@ export interface HistoryItemWire {
 
 interface InternalAgent {
   id: string;
+  sessionId: string;
   owner: string;
   name: string;
+  purpose?: string;
+  statusText?: string;
   harness: string;
   status: AgentStatus;
   workspace?: string;
@@ -163,6 +172,44 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "agents_sessions",
+    description: "List the current and related conversation sessions for an agent.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    inputSchema: {
+      type: "object",
+      required: ["agentId"],
+      properties: {
+        agentId: ID_SCHEMA,
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+        cursor: { type: "string", minLength: 1 },
+      },
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      required: ["agentId", "sessions"],
+      properties: {
+        agentId: ID_SCHEMA,
+        currentSessionId: ID_SCHEMA,
+        sessions: {
+          type: "array",
+          items: {
+            type: "object",
+            required: ["id", "role"],
+            properties: {
+              id: ID_SCHEMA,
+              role: { type: "string", enum: ["current", "branch", "previous", "archived"] },
+              parentSessionId: ID_SCHEMA,
+              createdAt: { type: "string", format: "date-time" },
+              updatedAt: { type: "string", format: "date-time" },
+            },
+          },
+        },
+        nextCursor: { type: "string", minLength: 1 },
+      },
+    },
+  },
+  {
     name: "agents_create",
     description: "Create a durable managed agent with at-most-once idempotencyKey.",
     inputSchema: {
@@ -171,11 +218,30 @@ const TOOL_DEFINITIONS = [
       properties: {
         idempotencyKey: { type: "string", minLength: 1 },
         harness: { type: "string", minLength: 1 },
+        sessionId: ID_SCHEMA,
         name: { type: "string" },
+        purpose: METADATA_TEXT_SCHEMA,
+        statusText: METADATA_TEXT_SCHEMA,
         model: { type: "string" },
         instructions: { type: "string" },
         workspace: { type: "string" },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "agents_update",
+    description: "Update a managed agent's descriptive metadata without changing its lifecycle.",
+    inputSchema: {
+      type: "object",
+      required: ["agentId"],
+      properties: {
+        agentId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9_.:-]+$" },
+        name: { type: "string", minLength: 1, maxLength: 80 },
+        purpose: { anyOf: [METADATA_TEXT_SCHEMA, { type: "null" }] },
+        statusText: { anyOf: [METADATA_TEXT_SCHEMA, { type: "null" }] },
+      },
+      anyOf: [{ required: ["name"] }, { required: ["purpose"] }, { required: ["statusText"] }],
       additionalProperties: false,
     },
   },
@@ -365,6 +431,7 @@ export class WorkerManagedAgentsServer {
         workspaces: "path",
         delete: ["archive"],
         history: ["messages", "tools"],
+        sessions: true,
       },
       [TASKS_EXTENSION_ID]: {},
     };
@@ -387,8 +454,14 @@ export class WorkerManagedAgentsServer {
         case "agents_get":
           result = this.opGet(caller, args);
           break;
+        case "agents_sessions":
+          result = this.opSessions(caller, args);
+          break;
         case "agents_create":
           result = await this.opCreate(caller, args);
+          break;
+        case "agents_update":
+          result = this.opUpdate(caller, args);
           break;
         case "agents_prompt":
           result = await this.opPrompt(caller, args);
@@ -496,7 +569,58 @@ export class WorkerManagedAgentsServer {
     return { agent: agentToWire(this.visibleAgent(caller, agentId)) };
   }
 
+  private opSessions(caller: CallerIdentity, args: Record<string, unknown>) {
+    const allowed = new Set(["agentId", "limit", "cursor"]);
+    if (Object.keys(args).some((key) => !allowed.has(key)) ||
+        typeof args.agentId !== "string" || args.agentId.length > 128 || !/^[A-Za-z0-9_.:-]+$/.test(args.agentId) ||
+        (args.limit !== undefined && (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100)) ||
+        (args.cursor !== undefined && (typeof args.cursor !== "string" || args.cursor.length === 0))) {
+      throw new ManagedOpError({ code: "unsupported", message: "Invalid sessions input.", retry: "never" });
+    }
+    const agent = this.visibleAgent(caller, args.agentId);
+    // A reference agent owns one transcript. No continuation cursor is issued.
+    if (args.cursor !== undefined) {
+      throw new ManagedOpError({ code: "unsupported", message: "Invalid sessions cursor.", retry: "never" });
+    }
+    return {
+      agentId: agent.id,
+      currentSessionId: agent.sessionId,
+      sessions: [{ id: agent.sessionId, role: "current", createdAt: agent.createdAt, updatedAt: agent.history.at(-1)?.at ?? agent.createdAt }],
+    };
+  }
+
+  private opUpdate(caller: CallerIdentity, args: Record<string, unknown>) {
+    const allowed = new Set(["agentId", "name", "purpose", "statusText"]);
+    if (Object.keys(args).some((key) => !allowed.has(key))) {
+      throw new ManagedOpError({ code: "unsupported", message: "Unknown update field.", retry: "never" });
+    }
+    if (args.name === undefined && args.purpose === undefined && args.statusText === undefined) {
+      throw new ManagedOpError({ code: "unsupported", message: "At least one metadata field is required.", retry: "never" });
+    }
+    const agentId = requireNonEmptyString(args.agentId, "unsupported", "agentId required");
+    if (agentId.length > 128 || !/^[A-Za-z0-9_.:-]+$/.test(agentId)) {
+      throw new ManagedOpError({ code: "unsupported", message: "Invalid agentId.", retry: "never" });
+    }
+    const name = args.name === undefined ? undefined : parseAgentName(args.name);
+    const purpose = args.purpose === null ? null : parseMetadataText(args.purpose);
+    const statusText = args.statusText === null ? null : parseMetadataText(args.statusText);
+    const agent = this.visibleAgent(caller, agentId);
+
+    if (name !== undefined) agent.name = name;
+    if (purpose === null) delete agent.purpose;
+    else if (purpose !== undefined) agent.purpose = purpose;
+    if (statusText === null) delete agent.statusText;
+    else if (statusText !== undefined) agent.statusText = statusText;
+    agent.updatedAt = new Date(Math.max(Date.now(), Date.parse(agent.updatedAt) + 1)).toISOString();
+    return { agent: agentToWire(agent) };
+  }
+
   private async opCreate(caller: CallerIdentity, args: Record<string, unknown>) {
+    if (args.sessionId !== undefined) {
+      throw new ManagedOpError({ code: "unsupported", message: "Attaching an existing session is not supported.", retry: "never" });
+    }
+    const purpose = parseMetadataText(args.purpose);
+    const statusText = parseMetadataText(args.statusText);
     const idempotencyKey = requireNonEmptyString(args.idempotencyKey, "unsupported", "idempotencyKey required");
     const harness = requireNonEmptyString(args.harness, "unsupported", "harness required");
     if (args.model !== undefined) {
@@ -540,7 +664,7 @@ export class WorkerManagedAgentsServer {
     }
 
     const fingerprint = await sha256Hex(
-      JSON.stringify({ harness, name: name ?? null, workspace: workspace ?? null }),
+      JSON.stringify({ harness, name: name ?? null, purpose: purpose ?? null, statusText: statusText ?? null, workspace: workspace ?? null }),
     );
     const ledgerKey = `${caller.principal}\0${idempotencyKey}`;
     const existing = this.createLedger.get(ledgerKey);
@@ -560,8 +684,11 @@ export class WorkerManagedAgentsServer {
     const id = `agt_${crypto.randomUUID()}`;
     const agent: InternalAgent = {
       id,
+      sessionId: `ses_${crypto.randomUUID()}`,
       owner: caller.principal,
       name: name ?? id,
+      purpose,
+      statusText,
       harness,
       status: "idle",
       workspace: workspace ?? caller.workspaceRoot,
@@ -939,7 +1066,10 @@ function isTerminal(state: SubmissionState): boolean {
 function agentToWire(a: InternalAgent): AgentWire {
   return {
     id: a.id,
+    sessionId: a.sessionId,
     name: a.name,
+    ...(a.purpose !== undefined ? { purpose: a.purpose } : {}),
+    ...(a.statusText !== undefined ? { statusText: a.statusText } : {}),
     harness: a.harness,
     status: a.status,
     ...(a.workspace !== undefined ? { workspace: a.workspace } : {}),
@@ -1026,6 +1156,21 @@ function jsonRpcError(id: string | number | null, code: number, message: string)
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseAgentName(value: unknown): string {
+  if (typeof value !== "string" || value.length < 1 || value.length > 80) {
+    throw new ManagedOpError({ code: "unsupported", message: "name must be 1–80 characters.", retry: "never" });
+  }
+  return value;
+}
+
+function parseMetadataText(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.trim().length < 1 || value.trim().length > MAX_METADATA_LEN) {
+    throw new ManagedOpError({ code: "unsupported", message: "Metadata must be trimmed, nonempty text of at most 200 characters.", retry: "never" });
+  }
+  return value.trim();
 }
 
 function requireNonEmptyString(value: unknown, code: string, message: string): string {

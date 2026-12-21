@@ -261,7 +261,12 @@ pub fn serve_ipc(
     let sessions_directory = sessions_directory_for(server_directory);
     let (core, previous_stop) = {
         let _inside = runtime.enter();
-        open_core(server_directory, &sessions_directory, &socket_path.0)?
+        open_core_at(
+            server_directory,
+            &sessions_directory,
+            &socket_path.0,
+            &remote_access.endpoint,
+        )?
     };
     let host = Arc::new(relay_host::RelayHostAdapter::new(Arc::clone(&core)));
     let credentials = remote_access.credential_storage.open(server_directory);
@@ -362,10 +367,25 @@ pub fn serve_ipc(
 }
 
 /// Opens the store and everything axod keeps beside it, and the previous axod's stop record.
+#[cfg(test)]
 fn open_core(
     server_directory: &Path,
     sessions_directory: &Path,
     agent_socket: &Path,
+) -> Result<(Arc<core::Core>, Option<stop_notice::DaemonStop>), Box<dyn std::error::Error>> {
+    open_core_at(
+        server_directory,
+        sessions_directory,
+        agent_socket,
+        &RelayEndpoint::parse("http://127.0.0.1:9")?,
+    )
+}
+
+fn open_core_at(
+    server_directory: &Path,
+    sessions_directory: &Path,
+    agent_socket: &Path,
+    endpoint: &RelayEndpoint,
 ) -> Result<(Arc<core::Core>, Option<stop_notice::DaemonStop>), Box<dyn std::error::Error>> {
     fs::create_dir_all(server_directory)?;
     let server_directory = fs::canonicalize(server_directory)?;
@@ -392,6 +412,7 @@ fn open_core(
         home,
         attach_socket_path: server_directory.join(ATTACH_SOCKET_FILE),
         agent_socket: agent_socket.to_path_buf(),
+        mcp_url: endpoint.mcp_url(),
         pi_directories,
         sessions_directory: sessions_directory.to_path_buf(),
         settings,
@@ -809,6 +830,7 @@ async fn share_call<T: serde::de::DeserializeOwned>(
                     "this Mac is not connected to its Axo account; link it under Settings > Remote Access, or check that it is online"
                 }
                 RelayCallError::TooLarge => "the conversation is too large to share",
+                RelayCallError::Busy => "an earlier sync request is still pending; retry later",
                 RelayCallError::Rejected { .. } => "Axo's cloud refused the conversation",
                 RelayCallError::Disconnected
                 | RelayCallError::TimedOut

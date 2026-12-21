@@ -439,7 +439,7 @@ fn agents_lists_every_agent_with_its_capabilities() {
         .collect();
     assert_eq!(
         names,
-        ["pi", "codex", "opencode", "claude-code"],
+        ["pi", "codex", "opencode", "claude-code", "agy"],
         "{listed}"
     );
     for agent in agents {

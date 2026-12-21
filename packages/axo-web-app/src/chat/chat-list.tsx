@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { useProjects, ProjectLink, projectRef } from "./projects.tsx";
 import { Icon } from "./icons.tsx";
+import { SessionDetails } from "./session-details.tsx";
 import { followInApp } from "./route.ts";
 import {
   adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, sessionLimitChoices, groupOrders, sidebarTitles, holdingSections, pinnedOrders,
@@ -151,7 +152,7 @@ export function ChatList({ entries, asking, working, openChat, pageVisible, navi
   // Project sessions contribute to the marker above. Only explicit pins also get their own row.
   const visible = useMemo(() => entries.filter(entry => pins.has(entry.session.sessionId)
     || (projects.filed ? !projects.filed.has(chatKey(entry)) : !!projects.error)), [entries, pins, projects.filed, projects.error]);
-  const live = useMemo(() => chatSections(visible, { pins, settings }), [visible, pins, settings]);
+  const live = useMemo(() => chatSections(visible, { pins, settings, asking, working }), [visible, pins, settings, asking, working]);
   const [held, setHeld] = useState<ChatSection[] | null>(null);
   // Keep the displayed order fixed during keyboard navigation even as new activity arrives.
   const [keyboardHeld, setKeyboardHeld] = useState<ChatSection[] | null>(null);
@@ -390,7 +391,7 @@ const ChatRow = memo(function ChatRow({ entry, now, pinned, unseen, asking, work
       onPointerDown={onPointerDown} onPointerUp={endPress} onPointerCancel={endPress} onPointerMove={event => { if (event.pointerType === "touch" && (Math.abs(event.movementX) > 4 || Math.abs(event.movementY) > 4)) endPress(); }}>
       <button className={selected ? "chat-row selected" : "chat-row"} aria-current={selected ? "page" : undefined}
         onClick={() => { if (press.current?.fired) { press.current = null; return; } onSelect(host.hostId, session.sessionId); }}>
-        <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}>{chatTitle(session)}</span>
+        <span className={bold ? "chat-row-name unseen" : "chat-row-name"} title={chatTitle(session)}><span className="chat-row-title">{chatTitle(session)}</span><SessionDetails session={session} wrap /></span>
         <span className="chat-row-marker">
           <SessionMarker activity={sessionActivity(entry, asking, working)} unread={dot}
             fallback={<span className="chat-row-age">{age}</span>} />

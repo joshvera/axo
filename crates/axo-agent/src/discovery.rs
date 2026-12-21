@@ -53,6 +53,7 @@ pub const fn override_variable(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Pi => "AXO_PI_EXECUTABLE",
         AgentKind::Codex => "AXO_CODEX_EXECUTABLE",
+        AgentKind::Agy => "AXO_AGY_EXECUTABLE",
         AgentKind::OpenCode => "AXO_OPENCODE_EXECUTABLE",
         AgentKind::ClaudeCode => "AXO_CLAUDE_CODE_EXECUTABLE",
     }
@@ -63,6 +64,7 @@ pub const fn executable_name(kind: AgentKind) -> &'static str {
     match kind {
         AgentKind::Pi => "pi",
         AgentKind::Codex => "codex",
+        AgentKind::Agy => "agy",
         AgentKind::OpenCode => "opencode",
         AgentKind::ClaudeCode => "claude",
     }
@@ -73,6 +75,7 @@ fn installer_directories(kind: AgentKind) -> &'static [&'static str] {
     match kind {
         AgentKind::Pi => &[".local/bin", ".bun/bin", ".npm-global/bin"],
         AgentKind::Codex => &[".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"],
+        AgentKind::Agy => &[".local/bin"],
         AgentKind::OpenCode => &[".opencode/bin", ".local/bin", ".bun/bin", ".npm-global/bin"],
         AgentKind::ClaudeCode => &[".local/bin", ".claude/local", ".bun/bin", ".npm-global/bin"],
     }
@@ -83,13 +86,16 @@ const SYSTEM_DIRECTORIES: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 /// Every place `kind` may be, in the order they are tried. An explicit path is the only one.
 pub fn candidates(kind: AgentKind, places: &SearchPlaces) -> Vec<PathBuf> {
+    search_paths(executable_name(kind), installer_directories(kind), places)
+}
+
+pub(crate) fn search_paths(name: &str, directories: &[&str], places: &SearchPlaces) -> Vec<PathBuf> {
     if let Some(explicit) = &places.explicit {
         return vec![explicit.clone()];
     }
-    let name = executable_name(kind);
     let mut candidates: Vec<PathBuf> = places.path.iter().map(|dir| dir.join(name)).collect();
     candidates.extend(
-        installer_directories(kind)
+        directories
             .iter()
             .map(|dir| places.home.join(dir).join(name)),
     );
@@ -108,12 +114,14 @@ pub fn candidates(kind: AgentKind, places: &SearchPlaces) -> Vec<PathBuf> {
 pub fn find(kind: AgentKind, places: &SearchPlaces) -> Result<PathBuf, DiscoveryError> {
     candidates(kind, places)
         .into_iter()
-        .find(|candidate| is_executable_file(candidate))
+        .find(|candidate| {
+            (kind != AgentKind::Agy || candidate.is_absolute()) && is_executable_file(candidate)
+        })
         .and_then(|found| std::path::absolute(found).ok())
         .ok_or(DiscoveryError::NotInstalled(kind))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
@@ -133,6 +141,7 @@ pub fn minimum_version(kind: AgentKind) -> Option<AgentVersion> {
     match kind {
         AgentKind::Pi => None,
         AgentKind::Codex => version(0, 170, 0),
+        AgentKind::Agy => version(1, 6, 1),
         AgentKind::OpenCode => version(2, 0, 20),
         AgentKind::ClaudeCode => version(2, 1, 0),
     }
@@ -182,6 +191,16 @@ impl fmt::Display for DiscoveryError {
                 executable.display()
             ),
             DiscoveryError::Unsupported {
+                kind: AgentKind::Agy,
+                executable,
+                version,
+                ..
+            } => write!(
+                formatter,
+                "{} is agy {version}, expected agy 1.x >= 1.6.1",
+                executable.display()
+            ),
+            DiscoveryError::Unsupported {
                 kind,
                 executable,
                 version,
@@ -227,7 +246,7 @@ pub async fn discover(
     let version = AgentVersion::parse(&output)
         .ok_or_else(|| unrecognized("its --version printed no version".to_owned()))?;
     if let Some(minimum) = minimum_version(kind)
-        && version < minimum
+        && (version < minimum || (kind == AgentKind::Agy && version.major != 1))
     {
         return Err(DiscoveryError::Unsupported {
             kind,
@@ -244,7 +263,7 @@ pub async fn discover(
 }
 
 /// What `<executable> --version` prints on stdout, killed after `timeout`.
-async fn version_output(executable: &Path, timeout: Duration) -> io::Result<String> {
+pub(crate) async fn version_output(executable: &Path, timeout: Duration) -> io::Result<String> {
     let mut child = tokio::process::Command::new(executable)
         .arg("--version")
         .stdin(Stdio::null())
