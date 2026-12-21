@@ -39,6 +39,8 @@ final class SessionsModel {
 
   /// What agents and Axo's tools ask the person on this Mac (RFD0029).
   @ObservationIgnored let elicitations: ElicitationsModel
+  /// Live Rex layout/name synchronizer, attached by `AxoCompanion`.
+  @ObservationIgnored var rexLayoutSync: RexLayoutSync?
 
   /// The daemon client, for collaborators such as `TerminalCatalogSync`.
   var catalogClient: AxodClient? { client }
@@ -143,24 +145,50 @@ final class SessionsModel {
     ["axo"] + (name.map { ["--name=\($0)"] } ?? [])
   }
 
+  static func windowLabel(for session: TerminalSession) -> String {
+    session.displayName
+  }
+
   /// Attaches the person's terminal to an open Session, without a question on this Mac
   /// (RFD0100).
   /// A terminal already attached to it comes forward instead (`TerminalFocus`).
   func openInTerminal(_ sessionID: SessionID) {
     guard let session = catalog.session(for: sessionID) else { return }
     SpotlightSessions.shared.recordOpened(session)
+    let rawID = sessionID.rawValue
+    let sync = rexLayoutSync
+    let preferredSession = sync?.preferredRexSession(for: rawID)
+    let label = Self.windowLabel(for: session)
     Task {
       if await TerminalFocus.bringForward(
-        await attachedTerminals(sessionID), sessionID: sessionID.rawValue)
+        await attachedTerminals(sessionID),
+        sessionID: rawID,
+        onFocusedRexBlock: { location in
+          sync?.recordAttachment(
+            axoSessionID: rawID,
+            rexSessionID: location.sessionID,
+            windowID: location.windowID,
+            blockID: location.blockID)
+        })
       {
         report(nil)
         return
       }
       report(
         await TerminalLauncher.run(
-          ["axo", "attach", sessionID.rawValue],
+          ["axo", "attach", rawID],
           in: URL(fileURLWithPath: session.folder),
-          windowLabel: session.name))
+          windowLabel: label,
+          sessionID: rawID,
+          preferredSession: preferredSession,
+          onLaunched: { outcome in
+            sync?.recordAttachment(
+              axoSessionID: rawID,
+              rexSessionID: outcome.sessionID,
+              rexSessionLabel: outcome.sessionLabel,
+              windowID: outcome.windowID,
+              blockID: outcome.blockID)
+          }))
     }
   }
 

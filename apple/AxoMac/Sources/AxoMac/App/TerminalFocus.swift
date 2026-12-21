@@ -37,14 +37,19 @@ enum TerminalFocus {
   ///
   /// When `sessionID` is provided and no `axo.terminal.clients` process matched (for example,
   /// a Codex session attached directly via `codex --remote`, which does not hold `attach.sock`),
-  /// scans same-user processes for a Rex block carrying `AXO_SESSION_ID == sessionID` across any
-  /// Rex session.
-  static func bringForward(_ processes: [pid_t], sessionID: String? = nil) async -> Bool {
+  /// scans same-user processes for a Rex block belonging to `sessionID` across any Rex session.
+  /// When a Rex block is focused, invokes `onFocusedRexBlock` with its live `(sessionID, windowID, blockID)`.
+  static func bringForward(
+    _ processes: [pid_t],
+    sessionID: String? = nil,
+    onFocusedRexBlock: (@MainActor (TerminalLauncher.RexBlockLocation) -> Void)? = nil
+  ) async -> Bool {
     for process in processes.reversed() {
       if let blockID = environmentVariable("REX_BLOCK", of: process),
         !blockID.isEmpty,
-        await TerminalLauncher.focusRexBlock(blockID)
+        let location = await TerminalLauncher.focusRexBlockLocation(blockID)
       {
+        onFocusedRexBlock?(location)
         return true
       }
       guard
@@ -56,7 +61,8 @@ enum TerminalFocus {
     }
     if let sessionID, !sessionID.isEmpty {
       for blockID in rexBlocks(forSession: sessionID).reversed() {
-        if await TerminalLauncher.focusRexBlock(blockID) {
+        if let location = await TerminalLauncher.focusRexBlockLocation(blockID) {
+          onFocusedRexBlock?(location)
           return true
         }
       }
@@ -64,9 +70,24 @@ enum TerminalFocus {
     return false
   }
 
-  /// Finds `REX_BLOCK` values of same-user processes whose environment has
-  /// `AXO_SESSION_ID == sessionID`, regardless of which Rex session owns the block.
+  /// A live binding between an Axo Session ID and the Rex block (`REX_BLOCK`) running an attached
+  /// client for it.
+  struct RexSessionBinding: Equatable, Sendable {
+    let sessionID: String
+    let blockID: String
+  }
+
+  /// Finds `REX_BLOCK` values of same-user processes attached to `sessionID`, regardless of which
+  /// Rex session owns the block.
   static func rexBlocks(forSession sessionID: String) -> [String] {
+    allRexSessionBindings()
+      .filter { $0.sessionID == sessionID }
+      .map(\.blockID)
+  }
+
+  /// Scans same-user processes for every `(axoSessionID, rexBlockID)` pair currently running
+  /// inside Rex.
+  nonisolated static func allRexSessionBindings() -> [RexSessionBinding] {
     var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(getuid())]
     var size = 0
     guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return [] }
@@ -75,19 +96,20 @@ enum TerminalFocus {
     guard sysctl(&mib, u_int(mib.count), &procs, &size, nil, 0) == 0, size > 0 else { return [] }
     let actualCount = size / MemoryLayout<kinfo_proc>.stride
     var seen = Set<String>()
-    var blocks: [String] = []
+    var bindings: [RexSessionBinding] = []
     for index in 0..<actualCount {
       let pid = procs[index].kp_proc.p_pid
       guard pid > 1, pid != getpid() else { continue }
       guard let data = procArgs2(of: pid) else { continue }
-      guard parseEnvironmentVariable("AXO_SESSION_ID", fromProcArgs2: data) == sessionID,
-        let blockID = parseEnvironmentVariable("REX_BLOCK", fromProcArgs2: data),
+      guard let blockID = parseEnvironmentVariable("REX_BLOCK", fromProcArgs2: data),
         !blockID.isEmpty,
-        seen.insert(blockID).inserted
+        let sessionID = parseAxoSessionID(fromProcArgs2: data),
+        !sessionID.isEmpty,
+        seen.insert("\(sessionID)|\(blockID)").inserted
       else { continue }
-      blocks.append(blockID)
+      bindings.append(RexSessionBinding(sessionID: sessionID, blockID: blockID))
     }
-    return blocks
+    return bindings
   }
 
   /// A running app with a user interface, other than Axo itself.
@@ -114,7 +136,7 @@ enum TerminalFocus {
   }
 
   /// Reads raw `KERN_PROCARGS2` bytes for a same-user process.
-  private static func procArgs2(of pid: pid_t) -> Data? {
+  nonisolated private static func procArgs2(of pid: pid_t) -> Data? {
     guard pid > 1 else { return nil }
     var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
     var size = 0
@@ -130,8 +152,75 @@ enum TerminalFocus {
     return buffer
   }
 
+  /// Extracts the Axo Session ID associated with a process from its `KERN_PROCARGS2` buffer.
+  /// Checks `AXO_SESSION_ID` in the environment first, then falls back to known CLI invocations:
+  /// - `axo attach <session-id>`
+  /// - `codex --remote unix://.../pi-sessions/<session-id>.codex.sock ...`
+  nonisolated static func parseAxoSessionID(fromProcArgs2 data: Data) -> String? {
+    if let envID = parseEnvironmentVariable("AXO_SESSION_ID", fromProcArgs2: data),
+      !envID.isEmpty
+    {
+      return envID
+    }
+    return parseAxoSessionID(fromArguments: parseArguments(fromProcArgs2: data))
+  }
+
+  /// Extracts the Axo Session ID from a process's `argv` array.
+  nonisolated static func parseAxoSessionID(fromArguments args: [String]) -> String? {
+    guard let program = args.first else { return nil }
+    let binary = URL(fileURLWithPath: program).lastPathComponent
+
+    if binary == "axo" {
+      if let attachIndex = args.firstIndex(of: "attach"), attachIndex + 1 < args.count {
+        let candidate = args[attachIndex + 1]
+        if !candidate.isEmpty, !candidate.hasPrefix("-") {
+          return candidate
+        }
+      }
+    }
+
+    for arg in args.dropFirst() {
+      guard let range = arg.range(of: "/pi-sessions/"),
+        arg.hasSuffix(".codex.sock")
+      else { continue }
+      let suffix = arg[range.upperBound...]
+      let id = String(suffix.dropLast(".codex.sock".count))
+      if !id.isEmpty, !id.contains("/") {
+        return id
+      }
+    }
+    return nil
+  }
+
+  /// Parses `argv` from a `KERN_PROCARGS2` buffer.
+  nonisolated static func parseArguments(fromProcArgs2 data: Data) -> [String] {
+    let intSize = MemoryLayout<Int32>.size
+    guard data.count >= intSize else { return [] }
+    let argc: Int32 = data.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+    guard argc > 0 else { return [] }
+
+    let bytes = [UInt8](data)
+    var i = intSize
+    while i < bytes.count, bytes[i] != 0 { i += 1 }
+    while i < bytes.count, bytes[i] == 0 { i += 1 }
+
+    var args: [String] = []
+    args.reserveCapacity(Int(argc))
+    var remainingArgs = Int(argc)
+    while remainingArgs > 0, i < bytes.count {
+      let start = i
+      while i < bytes.count, bytes[i] != 0 { i += 1 }
+      if let arg = String(bytes: bytes[start..<i], encoding: .utf8) {
+        args.append(arg)
+      }
+      if i < bytes.count { i += 1 }
+      remainingArgs -= 1
+    }
+    return args
+  }
+
   /// Parses `KERN_PROCARGS2` bytes (`argc`, `exec_path`, `\0` padding, `argv`, `envp`).
-  static func parseEnvironmentVariable(_ name: String, fromProcArgs2 data: Data) -> String? {
+  nonisolated static func parseEnvironmentVariable(_ name: String, fromProcArgs2 data: Data) -> String? {
     let intSize = MemoryLayout<Int32>.size
     guard data.count >= intSize else { return nil }
     let argc: Int32 = data.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
