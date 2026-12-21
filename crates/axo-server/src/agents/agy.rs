@@ -127,26 +127,26 @@ async fn create(
     f: &Fixture,
     target: Option<SessionId>,
 ) -> Result<serde_json::Value, axo_managed_agents::ManagedError> {
-    service::create(
-        &f.core,
-        &Principal::Person,
-        CreateParams {
-            idempotency_key: if target.is_some() {
-                "agy-attach"
-            } else {
-                "agy-create"
-            }
-            .into(),
-            harness: "agy".into(),
-            workspace: Some(f.directory.display().to_string()),
-            name: None,
-            emoji: None,
-            session_id: target.map(|id| id.to_string()),
-            model: None,
-            instructions: None,
-        },
-    )
-    .await
+    service::create(&f.core, &Principal::Person, create_params(f, target)).await
+}
+
+fn create_params(f: &Fixture, target: Option<SessionId>) -> CreateParams {
+    CreateParams {
+        idempotency_key: if target.is_some() {
+            "agy-attach"
+        } else {
+            "agy-create"
+        }
+        .into(),
+        harness: "agy".into(),
+        workspace: Some(f.directory.display().to_string()),
+        name: None,
+        emoji: None,
+        session_id: target.map(|id| id.to_string()),
+        model: None,
+        thinking_level: None,
+        instructions: None,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -275,7 +275,13 @@ async fn managed_agy_turns() {
         .write(true)
         .open(&gate)
         .unwrap();
-    let created = create(&f, None).await.unwrap();
+    let mut params = create_params(&f, None);
+    params.model = Some("antigravity/gemini-helium".into());
+    params.thinking_level = Some(ThinkingLevel::Medium);
+    let created = service::create(&f.core, &Principal::Person, params)
+        .await
+        .unwrap();
+    assert_eq!(created["agent"]["model"], "antigravity/gemini-helium");
     assert_eq!(created["agent"]["harness"], "agy");
     let id = SessionId::parse(created["agent"]["id"].as_str().unwrap()).unwrap();
     f.wait_for_pi(id).await;
@@ -286,14 +292,6 @@ async fn managed_agy_turns() {
             .iter()
             .any(|m| m.id == "gemini-helium")
     );
-    crate::ops::set_model(
-        &f.core,
-        id,
-        Some(("antigravity".into(), "gemini-helium".into())),
-        Some(ThinkingLevel::Medium),
-    )
-    .await
-    .unwrap();
     let invalid = crate::ops::set_model(
         &f.core,
         id,

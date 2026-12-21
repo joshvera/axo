@@ -13,6 +13,7 @@ use axo_managed_agents::{
     HistoryDirection, IdempotencyKey, IdempotencyResolution, ListCursor, ManagedError, ManagedId,
     Principal, Submission, SubmissionState, check_visible, limits, resolve_idempotency,
 };
+use axo_protocol::{PiRuntime, ThinkingLevel};
 use axo_protocol::commands::{CommandId, StopTarget};
 use axo_protocol::rpc::{ArchivedSessionRecord, PromptDelivery, PromptText, SessionName};
 use axo_protocol::{Availability, PaneRole, SessionId, SessionRecord, SessionStatus, new_uuid_v4};
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::agents::history;
 use crate::agents::tracker::{ReconcileReason, reconcile_session};
+use crate::catalog::PiPhase;
 use crate::core::Core;
 use crate::ops;
 use crate::session::prompts::{self, Origin, PromptError, QUEUED_PROMPT_WAIT};
@@ -53,6 +55,7 @@ pub(crate) struct CreateParams {
     pub(crate) emoji: Option<String>,
     pub(crate) session_id: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) thinking_level: Option<ThinkingLevel>,
     pub(crate) instructions: Option<String>,
     pub(crate) workspace: Option<String>,
 }
@@ -452,6 +455,48 @@ async fn find_agent(core: &Arc<Core>, session_id: SessionId) -> Result<Agent, Ma
         .ok_or_else(|| ManagedError::new(ErrorCode::UnknownAgent, "No such agent."))
 }
 
+async fn configure_created(
+    core: &Core,
+    record: &SessionRecord,
+    harness: AgentKind,
+    model: Option<(&str, &str)>,
+    thinking: Option<ThinkingLevel>,
+) -> std::io::Result<SessionRecord> {
+    if record.agent != harness {
+        return Err(std::io::Error::other("session runs a different harness"));
+    }
+    let id = record.id;
+    sessions::wait_for_pi(core, id, QUEUED_PROMPT_WAIT).await?;
+    let pair = model.map(|(provider, id)| (provider.to_owned(), id.to_owned()));
+    ops::set_model(core, id, pair, thinking).await?;
+
+    // Command acceptance can precede pi.state. Only commit the create key
+    // once the connected harness reports every explicitly requested field.
+    let matches_request = |pi: &PiRuntime| {
+        thinking.is_none_or(|level| pi.thinking_level == level)
+            && model.is_none_or(|(provider, id)| {
+                pi.model
+                    .as_ref()
+                    .is_some_and(|m| m.provider == provider && m.id == id)
+            })
+    };
+    let mut catalog = core.catalog.subscribe();
+    let confirmed = catalog.wait_for(|view| {
+        view.sessions.get(&id).is_none_or(|entry| {
+            entry.pi != PiPhase::Connected || entry.record.pi.as_ref().is_some_and(matches_request)
+        })
+    });
+    tokio::time::timeout(QUEUED_PROMPT_WAIT, confirmed)
+        .await
+        .map_err(|_| std::io::Error::other("agent did not confirm requested configuration"))?
+        .map_err(|_| std::io::Error::other("session catalog closed"))?
+        .sessions
+        .get(&id)
+        .filter(|entry| entry.pi == PiPhase::Connected)
+        .map(|entry| entry.record.clone())
+        .ok_or_else(|| std::io::Error::other("agent disconnected during configuration"))
+}
+
 pub(crate) async fn create(
     core: &Arc<Core>,
     principal: &Principal,
@@ -467,12 +512,22 @@ pub(crate) async fn create(
             format!("unsupported harness: {}", params.harness),
         )
     })?;
-    if params.model.is_some() {
-        return Err(ManagedError::new(
-            ErrorCode::Unsupported,
-            "selecting a model at creation is not supported by this server yet",
-        ));
-    }
+    let model = params
+        .model
+        .as_deref()
+        .map(|raw| {
+            raw.split_once('/')
+                .filter(|(provider, id)| {
+                    !provider.is_empty()
+                        && !id.is_empty()
+                        && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+                .ok_or_else(|| {
+                    ManagedError::new(ErrorCode::Unsupported, "expected model provider/modelId")
+                })
+        })
+        .transpose()?;
+    let configured = model.is_some() || params.thinking_level.is_some();
     if params.instructions.is_some() {
         return Err(ManagedError::new(
             ErrorCode::Unsupported,
@@ -559,6 +614,17 @@ pub(crate) async fn create(
         params.workspace.as_deref(),
     );
 
+    // Keep legacy fingerprints byte-for-byte compatible. A configured attach
+    // must never replay a successful switch on another session.
+    let fingerprint = if configured {
+        Fingerprint::for_session_op(
+            "create:configured:v1",
+            &json!([fingerprint, params.thinking_level, params.session_id]),
+        )
+    } else {
+        fingerprint
+    };
+
     // §7.1: Check existing (principal, idempotencyKey) before creating anything.
     let existing = {
         let principal = principal.clone();
@@ -610,16 +676,27 @@ pub(crate) async fn create(
 
     let record = if let Some(raw_sid) = params.session_id.as_deref() {
         let target_sid = SessionId::parse(raw_sid).ok_or_else(|| {
-            ManagedError::new(ErrorCode::Unsupported, format!("invalid sessionId: {raw_sid}"))
+            ManagedError::new(
+                ErrorCode::Unsupported,
+                format!("invalid sessionId: {raw_sid}"),
+            )
         })?;
         // Verify visibility before attaching compute to an existing durable session log.
         let owner = core
             .store
             .read(move |db| axo_store::find_agent_owner_by_session(db, target_sid))
             .await
-            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?
-            .map(|row| row.principal);
-        check_visible(principal, owner.as_ref())?;
+            .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        check_visible(principal, owner.as_ref().map(|row| &row.principal))?;
+        // The owner row stores only one create key and preserves its principal.
+        if configured
+            && owner.is_some_and(|row| row.idempotency_key.is_some() || &row.principal != principal)
+        {
+            return Err(ManagedError::new(
+                ErrorCode::Unsupported,
+                "use agents_configure for an already managed agent",
+            ));
+        }
         sessions::attach_compute(
             core,
             target_sid,
@@ -628,9 +705,10 @@ pub(crate) async fn create(
         )
         .await
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                ManagedError::new(ErrorCode::UnknownAgent, format!("unknown sessionId: {raw_sid}"))
-            }
+            std::io::ErrorKind::NotFound => ManagedError::new(
+                ErrorCode::UnknownAgent,
+                format!("unknown sessionId: {raw_sid}"),
+            ),
             _ if agent_kind == axo_agent::AgentKind::Agy => {
                 ManagedError::new(ErrorCode::AgentUnavailable, e.to_string())
             }
@@ -660,6 +738,25 @@ pub(crate) async fn create(
         })?
     };
 
+    let record = if configured {
+        match configure_created(core, &record, agent_kind, model, params.thinking_level).await {
+            Ok(updated) => updated,
+            Err(error) => {
+                if params.session_id.is_none() {
+                    sessions::close(core, record.id)
+                        .await
+                        .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+                }
+                return Err(ManagedError::new(
+                    ErrorCode::AgentUnavailable,
+                    error.to_string(),
+                ));
+            }
+        }
+    } else {
+        record
+    };
+
     let record = if let Some(emoji) = params.emoji.clone() {
         ops::describe(core, record.id, None, Some(emoji))
             .await
@@ -674,10 +771,17 @@ pub(crate) async fn create(
         let fp = fingerprint.clone();
         let session_id = record.id;
         core.store
-            .call(move |db| axo_store::record_agent_owner(db, session_id, &principal, Some((&key, &fp))))
+            .call(move |db| {
+                axo_store::record_agent_owner(db, session_id, &principal, Some((&key, &fp)))
+            })
             .await
     };
     if let Err(err) = owner_result {
+        if configured && params.session_id.is_none() {
+            sessions::close(core, record.id)
+                .await
+                .map_err(|e| ManagedError::new(ErrorCode::Internal, e.to_string()))?;
+        }
         log::warn!(
             "event=managed_agents.record_owner_failed session_id={} reason={err}",
             record.id

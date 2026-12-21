@@ -240,3 +240,89 @@ fn managed_agents_and_sessions_rpc_lifecycle() {
         json!({ "agentId": &composed_id, "mode": "archive" }),
     ));
 }
+
+#[test]
+fn managed_create_applies_configuration_once_and_conflicts_on_effort_change() {
+    let axod = Axod::start();
+    let mut request = json!({
+        "idempotencyKey": "configured-create",
+        "harness": "pi",
+        "model": "fake/fake-2",
+        "thinkingLevel": "high",
+    });
+    let created = unwrap_ok(axod.ok("axo.managed.create", request.clone()));
+    assert_eq!(created["created"], true);
+    assert_eq!(created["agent"]["model"], "fake/fake-2");
+    let replay = unwrap_ok(axod.ok("axo.managed.create", request.clone()));
+    let log = axod.pi_log();
+    let states: Vec<Value> = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("MODEL:"))
+        .map(|state| serde_json::from_str(state).unwrap())
+        .collect();
+    assert_eq!(states.len(), 1, "{log}");
+    assert_eq!(states[0]["thinkingLevel"], "high");
+    assert_eq!(replay["created"], false);
+    assert_eq!(replay["agent"]["id"], created["agent"]["id"]);
+    request["thinkingLevel"] = json!("low");
+    let conflict = axod.ok("axo.managed.create", request);
+    assert_eq!(
+        conflict["error"]["code"], "idempotencyConflict",
+        "{conflict}"
+    );
+}
+
+#[test]
+fn rejected_configuration_leaves_no_open_agent_or_successful_replay() {
+    let axod = Axod::start();
+    let mut request = json!({"idempotencyKey":"retry-config", "harness":"pi"});
+    for (model, expected) in [
+        ("bare", "unsupported"),
+        ("/missing", "unsupported"),
+        ("fake/", "unsupported"),
+        ("fake/unknown", "agentUnavailable"),
+        // Fake Pi accepts the id but always reports provider "fake".
+        ("other/fake-2", "agentUnavailable"),
+    ] {
+        request["model"] = json!(model);
+        let failed = axod.ok("axo.managed.create", request.clone());
+        assert_eq!(failed["error"]["code"], expected, "{failed}");
+    }
+    let listed = unwrap_ok(axod.ok("axo.managed.list", json!({})));
+    assert_eq!(listed["agents"], json!([]));
+    request["model"] = json!("fake/fake-2");
+    let retry = unwrap_ok(axod.ok("axo.managed.create", request));
+    assert_eq!(retry["created"], true);
+    assert_eq!(retry["agent"]["model"], "fake/fake-2");
+}
+
+#[test]
+fn effort_only_attachment_preserves_the_session_and_replays() {
+    let axod = Axod::start();
+    let session = unwrap_ok(axod.ok(
+        "axo.sessions.create",
+        json!({
+            "idempotencyKey": "seed-session", "name": "Seed"
+        }),
+    ));
+    let id = &session["session"]["id"];
+    let mut request = json!({
+        "idempotencyKey": "attach-config", "sessionId": id, "harness":"pi", "thinkingLevel":"invalid"
+    });
+    let invalid = axod.ok("axo.managed.create", request.clone());
+    assert_eq!(invalid["error"]["code"], "unsupported", "{invalid}");
+    request["thinkingLevel"] = json!("low");
+    request["model"] = json!("fake/unknown");
+    let rejected = axod.ok("axo.managed.create", request.clone());
+    assert_eq!(rejected["error"]["code"], "agentUnavailable", "{rejected}");
+    request.as_object_mut().unwrap().remove("model");
+    let attached = unwrap_ok(axod.ok("axo.managed.create", request.clone()));
+    assert_eq!(attached["agent"]["id"], *id);
+    assert_eq!(attached["agent"]["model"], "fake/fake-1");
+    assert!(axod.pi_log().contains(r#""thinkingLevel":"low""#));
+    let replay = unwrap_ok(axod.ok("axo.managed.create", request.clone()));
+    assert_eq!(replay["created"], false);
+    request["idempotencyKey"] = json!("different-attach-key");
+    let refused = axod.ok("axo.managed.create", request);
+    assert_eq!(refused["error"]["code"], "unsupported", "{refused}");
+}
