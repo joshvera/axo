@@ -44,6 +44,9 @@ def main(argv=None):
             require(args.watch_approval_file is not None, 'Watch updates need a separate scoped Watch approval')
             approved(args.watch_approval_file)
     config = json.loads((REPO / 'config.json').read_text())
+    bundle_ids = config['apple']['bundle_ids']
+    phone_id = bundle_ids['phone']
+    watch_id = bundle_ids['watch']
     release = Release.read(REPO, COMMIT)
     VERSION = release.version
     BUILD = release.mobile_build
@@ -73,11 +76,13 @@ def main(argv=None):
         binding.write_text(json.dumps({'source': COMMIT, 'sha256': digest}))
     watch = phone / 'Watch/AxoWatchApp.app'
     widget = watch / 'PlugIns/AxoWatchComplicationExtension.appex'
-    for app, bundle in [(phone, 'dev.leostera.axo'), (watch, 'dev.leostera.axo.watch'), (widget, 'dev.leostera.axo.watch.complications')]:
+    for app, bundle in [(phone, phone_id), (watch, watch_id), (widget, watch_id + '.complications')]:
         info = plistlib.loads((app / 'Info.plist').read_bytes())
-        require((info['CFBundleIdentifier'], info['CFBundleShortVersionString'], info['CFBundleVersion']) == (bundle, VERSION, str(BUILD)), 'Release invariant failed')
+        require(info['CFBundleIdentifier'] == bundle, f'Unexpected bundle identity for {app.name}')
+        require((info['CFBundleShortVersionString'], info['CFBundleVersion']) == (VERSION, str(BUILD)), 'Release invariant failed')
         require(info.get('AXOIdentityMigrationMode') not in ('source', 'destination'), 'Normal companion must not run a probe/import gate')
-    require(plistlib.loads((watch / 'Info.plist').read_bytes())['WKCompanionAppBundleIdentifier'] == 'dev.leostera.axo', 'Release invariant failed')
+    require(plistlib.loads((watch / 'Info.plist').read_bytes())['WKCompanionAppBundleIdentifier'] == phone_id,
+            'Unexpected Watch companion identity')
     with (ROOT / 'inventory.log').open('w') as log:
         subprocess.run(['xcrun', 'devicectl', 'list', 'devices', '--json-output', str(ROOT / 'devices.json')], stdout=log, stderr=log, check=True, timeout=25)
     devices = json.loads((ROOT / 'devices.json').read_text())['result']['devices']
@@ -102,7 +107,7 @@ def main(argv=None):
             print(kind + ': unavailable; no dispatch', flush=True)
             continue
         device = matches[0]
-        bundle = 'dev.leostera.axo.watch' if kind == 'appleWatch' else 'dev.leostera.axo'
+        bundle = watch_id if kind == 'appleWatch' else phone_id
         app = watch if kind == 'appleWatch' else phone
 
         def call(label, arguments, timeout=45, required=True, selected=device):
@@ -135,7 +140,7 @@ def main(argv=None):
                 continue
             if kind == 'appleWatch':
                 peer = next((d for d in devices if d.get('hardwareProperties', {}).get('deviceType') == 'iPhone'))
-                if installed('paired-phone-before', selected=peer, identifier='dev.leostera.axo') != (VERSION, str(BUILD)):
+                if installed('paired-phone-before', selected=peer, identifier=phone_id) != (VERSION, str(BUILD)):
                     status('waitingForMatchingPhone')
                     print('Watch: held until the matching iPhone build is verified', flush=True)
                     continue

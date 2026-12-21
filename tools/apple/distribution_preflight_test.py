@@ -18,13 +18,13 @@ BUNDLE = "dev.leostera.axo"
 NOW = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
 
 
-def fixture(channel="development", apns=False, migration=False):
+def fixture(channel="development", apns=False, migration=False, bundle=BUNDLE):
     debugging = channel == "development"
     entitlements = {
-        "application-identifier": PREFIX + "." + BUNDLE,
+        "application-identifier": PREFIX + "." + bundle,
         "com.apple.developer.team-identifier": TEAM,
         "get-task-allow": debugging,
-        "keychain-access-groups": [PREFIX + "." + BUNDLE],
+        "keychain-access-groups": [PREFIX + "." + bundle],
     }
     if migration:
         entitlements["keychain-access-groups"].append(PREFIX + ".dev.leostera.axo.migration")
@@ -40,7 +40,7 @@ def fixture(channel="development", apns=False, migration=False):
     profile["Entitlements"]["keychain-access-groups"] = [PREFIX + ".*"]
     if channel != "app-store-connect":
         profile["ProvisionedDevices"] = ["synthetic-owned-device"]
-    info = {"CFBundleIdentifier": BUNDLE}
+    info = {"CFBundleIdentifier": bundle}
     if migration:
         info.update(AXOIdentityProbeMode="destination", AXOIdentityProbeAccessGroup=PREFIX + ".dev.leostera.axo.migration")
     return info, entitlements, profile
@@ -97,6 +97,13 @@ class MobilePolicyTests(unittest.TestCase):
             values[0]["AXOPushEnvironment"] = "production" if environment == "sandbox" else "sandbox"
             with self.assertRaises(policy.GateError):
                 self.check(values, channel, apns=True)
+
+    def test_fork_push_routing_must_match_development_signature(self):
+        bundle = "dev.joshvera.axo"
+        values = fixture(apns=True, bundle=bundle)
+        values[0]["AXOPushEnvironment"] = "production"
+        with self.assertRaisesRegex(policy.GateError, "Signed push routing"):
+            policy.mobile_policy(*values, bundle_id=bundle, team=TEAM, channel="development", apns=True, now=NOW)
 
     def test_all_channels_use_actual_prefix_not_team(self):
         for channel in ["development", "ad-hoc", "app-store-connect"]:
