@@ -185,7 +185,8 @@ pub fn managed_agent_tool_declarations() -> Vec<Value> {
             "name": { "type": "string", "minLength": 1, "maxLength": 80 },
             "emoji": { "type": "string", "minLength": 1, "maxLength": 16 },
             "sessionId": { "type": "string", "minLength": 1, "maxLength": 128 },
-            "model": { "type": "string" },
+            "model": { "type": "string", "description": "provider/modelId" },
+            "thinkingLevel": { "type": "string", "enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
             "instructions": { "type": "string", "maxLength": 100000 },
             "workspace": { "type": "string" }
         }), &["idempotencyKey", "harness"], false, false),
