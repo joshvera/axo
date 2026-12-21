@@ -998,6 +998,57 @@ async function forkWorkbench(agent: Session["agent"] = "pi") {
   return { workbench, account };
 }
 
+test("Antigravity steering refusal preserves the draft without sending a different delivery", async t => {
+  const { workbench, account } = await forkWorkbench("agy");
+  t.after(() => workbench.dispose());
+  account.failNext = new AxoRpcError("Steering unavailable", -32602);
+  assert.deepEqual(await workbench.send("steer"), { kind: "failed" });
+  const prompts = account.commands.filter(call => call.method === "axo.remote.session.prompt");
+  assert.deepEqual(prompts.map(call => [call.params.sessionId, call.params.delivery]), [[sid(1), "steer"]]);
+  assert.deepEqual(workbench.followUps, []);
+  assert.equal(workbench.draft(), "Keep my draft");
+});
+
+test("fork: Antigravity requires a compatible plan and an explicit alternative selection", async t => {
+  const { workbench, account } = await forkWorkbench();
+  t.after(() => workbench.dispose());
+  account.answers.set(forkPlanMethod, planFor({ kind: "choose", agents: ["codex"] }));
+  workbench.chooseHost(forkTarget.hostId);
+  await tick();
+  workbench.chooseHostForkAgent("agy");
+  await workbench.confirmHostFork("");
+  assert.deepEqual(forkCalls(account), []);
+  workbench.cancelHostFork();
+
+  account.answers.set(forkPlanMethod, planFor({ kind: "choose", agents: ["agy"] }));
+  account.answers.set(forkMethod, { session: { sessionId: sid(7) } });
+  workbench.chooseHost(forkTarget.hostId);
+  await tick();
+  await workbench.confirmHostFork("");
+  assert.deepEqual(forkCalls(account), []);
+  workbench.chooseHostForkAgent("agy");
+  await workbench.confirmHostFork("");
+  assert.deepEqual(forkCalls(account).map(call => call.params.agent), ["agy"]);
+  assert.equal(workbench.selectedSession?.agent, "agy");
+  assert.equal(workbench.selectedSession?.sessionId, sid(7));
+  assert.equal(workbench.draft(), "");
+  workbench.selectChat(hostId, sid(1));
+  assert.equal(workbench.draft(), "Keep my draft");
+});
+
+test("fork: an unavailable Antigravity source plan cannot create a child", async t => {
+  const { workbench, account } = await forkWorkbench("agy");
+  t.after(() => workbench.dispose());
+  account.answers.set(forkPlanMethod, { sourceAgent: "agy", historyFormat: "test", decision: { kind: "unavailable" } });
+  workbench.chooseHost(forkTarget.hostId);
+  await tick();
+  assert.equal(plans(account).length, 1);
+  workbench.chooseHostForkAgent("pi");
+  await workbench.confirmHostFork("");
+  assert.deepEqual(forkCalls(account), []);
+  assert.equal(workbench.draft(), "Keep my draft");
+});
+
 test("fork: cancel a pending plan; keep omits agent and opens only the returned child", async () => {
   const { workbench, account } = await forkWorkbench();
   const selection = workbench.selection;

@@ -748,6 +748,23 @@ final class AccountConnectionTests: XCTestCase {
     }
   }
 
+  func testAntigravityForkPlansAndHandoffRespectTheDestinationDecision() throws {
+    let decoder = JSONDecoder()
+    let offered = try decoder.decode(SessionForkPlan.self, from: Data(
+      #"{"sourceAgent":"pi","historyFormat":"pi/3","decision":{"kind":"choose","agents":["agy"]}}"#.utf8))
+    XCTAssertEqual(offered.decision, .choose([.agy]))
+    let unavailable = try decoder.decode(SessionForkPlan.self, from: Data(
+      #"{"sourceAgent":"agy","historyFormat":"test","decision":{"kind":"unavailable"}}"#.utf8))
+    XCTAssertEqual(unavailable.sourceAgent, .agy)
+    XCTAssertEqual(unavailable.decision, .unavailable)
+
+    let destination = UUID()
+    let child = RemoteSession(hostId: destination, sessionId: 9, agent: .agy)
+    let handoff = try SessionForkWebHandoff(child: child, sourceID: 3, destinationID: destination, agent: .agy)
+    XCTAssertEqual(handoff.agent, .agy)
+    XCTAssertThrowsError(try SessionForkWebHandoff(child: child, sourceID: 3, destinationID: destination, agent: .codex))
+  }
+
   func testForkHandoffRequiresConfirmedDestinationChildAndHarness() throws {
     let destination = UUID(uuidString: "ABCDEF00-95FD-4C93-8586-A71A8A52BF73")!
     let validChild = RemoteSession(
