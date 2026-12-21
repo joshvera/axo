@@ -12,9 +12,9 @@ test("no deployment has a workers.dev URL or preview URLs", () => {
   }
 });
 
-test("production serves axo.leostera.dev from its own buckets", () => {
+test("production serves axo.joshvera.dev from its own buckets", () => {
   assert.equal(production.name, "axo-public-app");
-  assert.deepEqual(production.domains, ["axo.leostera.dev"]);
+  assert.deepEqual(production.domains, ["axo.joshvera.dev"]);
   assert.deepEqual(production.buckets, { publicSessions: "axo-public-sessions", cdn: "axo-cdn", assets: "axo-assets" });
 });
 
