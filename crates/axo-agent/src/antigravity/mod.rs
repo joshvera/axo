@@ -68,7 +68,9 @@ async fn find(places: &SearchPlaces) -> io::Result<Installed> {
 }
 
 impl Installed {
-    /// Use a private, freshly created Gemini directory. The caller owns its lifetime.
+    /// Redirect Gemini state, logs and temporary files into a fresh directory.
+    /// Retains HOME and native account access. This does not isolate credentials
+    /// or confine tools to the workspace. The caller owns directory cleanup.
     pub fn with_fresh_state(mut self, directory: &Path) -> io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new().mode(0o700).create(directory)?;

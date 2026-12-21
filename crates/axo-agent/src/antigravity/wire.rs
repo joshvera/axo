@@ -33,6 +33,7 @@ pub fn response(mut frame: Value, id: u64) -> io::Result<Value> {
 }
 
 pub struct Connection {
+    group: ProcessGroup,
     child: Child,
     reader: BufReader<ChildStdout>,
     partial: Vec<u8>,
@@ -44,7 +45,7 @@ impl Connection {
         let mut command = Command::new(installed.executable());
         if installed.state_directory.is_some() {
             command.env_clear();
-            for key in ["HOME", "USER", "PATH", "LANG", "TMPDIR"] {
+            for key in ["HOME", "USER", "PATH", "LANG"] {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
                 }
@@ -59,20 +60,24 @@ impl Connection {
         ]);
         if let Some(directory) = &installed.state_directory {
             command
+                .env("TMPDIR", directory)
                 .arg("--gemini-dir")
                 .arg(directory)
                 .arg("--cli_log_file")
                 .arg(directory.join("acp.log"));
         }
         let mut child = command
+            .process_group(0)
             .current_dir(cwd)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        let group = ProcessGroup(child.id().ok_or(io::ErrorKind::BrokenPipe)? as libc::pid_t);
         let reader = BufReader::new(child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?);
         Ok(Self {
+            group,
             child,
             reader,
             partial: vec![],
@@ -82,18 +87,17 @@ impl Connection {
 
     pub async fn close(mut self) -> io::Result<()> {
         drop(self.child.stdin.take());
-        match timeout(Duration::from_secs(2), self.child.wait()).await {
-            Ok(Err(error)) => Err(error),
-            Ok(Ok(status)) if status.success() => Ok(()),
-            Ok(_) => Err(io::Error::other("agy exited unsuccessfully")),
-            Err(_) => {
-                self.child.kill().await?;
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "agy did not exit on EOF",
-                ))
-            }
+        // Keep the leader unreaped until the group is signalled, so its ID
+        // cannot be reused between observing a normal exit and cleanup.
+        let exit = timeout(Duration::from_secs(2), self.group.wait_for_exit()).await;
+        self.group
+            .terminate(exit.as_ref().is_ok_and(Result::is_ok))?;
+        let status = timeout(Duration::from_secs(2), self.child.wait()).await??;
+        exit.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "agy did not exit on EOF"))??;
+        if !status.success() {
+            return Err(io::Error::other("agy exited unsuccessfully"));
         }
+        Ok(())
     }
 
     pub async fn prompt(&mut self, id: u64, session: &str, text: &str) -> io::Result<()> {
@@ -272,5 +276,76 @@ impl Connection {
         self.request(0, "session/close", json!({"sessionId":session}))
             .await?;
         Ok(())
+    }
+}
+
+// Own only the private group created by process_group(0). Descendants that
+// create a separate session require an OS containment boundary.
+struct ProcessGroup(libc::pid_t);
+
+impl ProcessGroup {
+    async fn wait_for_exit(&self) -> io::Result<()> {
+        loop {
+            {
+                // SAFETY: zeroed output storage, our unreaped child, non-reaping wait.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.0 as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                    )
+                };
+                if rc < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                } else if info.si_signo == libc::SIGCHLD {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn terminate(&mut self, _exited: bool) -> io::Result<()> {
+        if self.0 <= 1 {
+            return Ok(());
+        }
+        // SAFETY: the group leader has not been reaped, and is our own child.
+        if unsafe { libc::kill(-self.0, libc::SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            // Darwin reports EPERM for a group containing only a zombie.
+            // Verify membership before treating this as an empty group.
+            #[cfg(target_os = "macos")]
+            if _exited && error.raw_os_error() == Some(libc::EPERM) {
+                let mut members = [0 as libc::pid_t; 2];
+                // SAFETY: pass a writable two-pid array and its byte size.
+                let count = unsafe {
+                    libc::proc_listpgrppids(
+                        self.0,
+                        members.as_mut_ptr().cast(),
+                        std::mem::size_of_val(&members) as i32,
+                    )
+                };
+                if count == 0 || (count == 1 && members[0] == self.0) {
+                    self.0 = 0;
+                    return Ok(());
+                }
+            }
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        self.0 = 0;
+        Ok(())
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let _ = self.terminate(false);
     }
 }

@@ -532,3 +532,47 @@ open("eof","w").close()
         assert!(failure);
     }
 }
+
+#[tokio::test]
+async fn normal_exit_and_task_abort_release_descendant_resources() {
+    for abort in [false, true] {
+        let (home, commands, mut events, task) = Fixture::start(
+            r#"
+import fcntl,signal
+lock=open("descendant","w")
+fcntl.flock(lock,fcntl.LOCK_EX)
+if os.fork()==0:
+    signal.alarm(4)
+    signal.pause()
+    os._exit(0)
+lock.close()
+send(id=new["id"],result=dict(sessionId="s"))
+close()
+"#,
+        )
+        .await;
+        assert!(matches!(
+            timeout(WAIT, events.recv()).await.unwrap(),
+            Some(AgentEvent::Bound { .. })
+        ));
+        if abort {
+            task.abort();
+        } else {
+            commands.shutdown(WAIT).await.unwrap();
+        }
+        let result = timeout(WAIT, task).await.unwrap();
+        assert_eq!(result.is_err(), abort);
+        let file = fs::File::open(home.0.join("descendant")).unwrap();
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(fs::TryLockError::WouldBlock) => tokio::task::yield_now().await,
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+        })
+        .await
+        .expect("descendant retained a live lock after the link ended");
+    }
+}
