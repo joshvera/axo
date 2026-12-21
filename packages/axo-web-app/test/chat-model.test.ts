@@ -21,7 +21,7 @@ import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
 import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, ordered, parseGrouping, sessionActivity, SessionPins, SessionSeen, compareChatTitles, workingFirst } from "../src/chat/sidebar.ts";
-import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
+import { agentLabel, ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
   const document = webviewDocument("<p>graph</p>", { scheme: "dark", reducedMotion: false, vars: { "--bg": "transparent" } });
@@ -2133,6 +2133,16 @@ test("agent discovery filters the selected host and prevents unavailable choices
   assert.deepEqual(workbench.availableCodingAgents, ["codex"]);
   assert.equal(workbench.newChatAgent, "codex");
   workbench.chooseAgent("claude-code");
+  assert.equal(workbench.newChatAgent, "codex");
+  workbench.chooseAgent("agy");
+  assert.equal(workbench.newChatAgent, "codex");
+  account.answers.set("axo.remote.agents.list", { agents: ["agy", "codex"] });
+  await workbench.refreshAvailableCodingAgents();
+  assert.deepEqual(workbench.availableCodingAgents, ["codex", "agy"]);
+  workbench.chooseAgent("agy");
+  assert.equal(workbench.newChatAgent, "agy");
+  assert.equal(agentLabel(workbench.newChatAgent), "Antigravity");
+  workbench.chooseAgent("codex");
   assert.equal(workbench.newChatAgent, "codex");
   account.answers.set("axo.remote.agents.list", { agents: [] });
   await workbench.refreshAvailableCodingAgents();

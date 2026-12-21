@@ -188,10 +188,17 @@ assert.equal(ajv.getSchema(appsSchema("BashCall"))(relativeBash), false, "and by
 const remoteCreate = await fixture("host-session-create.call.json");
 const hostCallSchema = "https://schemas.axo.leostera.dev/v1/host-relay.schema.json#/$defs/Call";
 validateWith(hostCallSchema, remoteCreate);
+const availableSchema = "https://schemas.axo.leostera.dev/v1/host-relay.schema.json#/$defs/AvailableAgents";
+const allAgents = ["pi", "codex", "opencode", "claude-code", "agy"];
+for (const [agents, expected] of [[allAgents, true], [[...allAgents, "pi"], false], [["unknown"], false]]) {
+  assert.equal(ajv.getSchema(availableSchema)({ agents }), expected);
+  assert.equal(hostV1Results["axo.remote.agents.list"].safeParse({ agents }).success, expected);
+}
+validateWith(localCallSchema, { jsonrpc: "2.0", id: 1, method: "axo.session.create", params: { agent: "agy" } });
 const fork = await fixture("host-session-fork.call.json");
 const forkParams = hostV1Methods[fork.method];
 for (const params of [fork.params, { ...fork.params, folder: undefined, head: 0 },
-  { ...fork.params, agent: "codex" }, { ...fork.params, folder: "C:\\Users\\Leo\\project" }, { ...fork.params, folder: "D:/work" }]) {
+  { ...fork.params, agent: "codex" }, { ...fork.params, agent: "agy" }, { ...fork.params, folder: "C:\\Users\\Leo\\project" }, { ...fork.params, folder: "D:/work" }]) {
   validateWith(hostCallSchema, { ...fork, params });
   assert.ok(forkParams.safeParse(params).success);
 }
@@ -250,6 +257,15 @@ for (const [decision, valid] of [
   [{ kind: "unavailable", agents: [] }, false],
 ]) {
   const value = { ...planResult, decision };
+  assert.equal(ajv.getSchema(planResultSchema)(value), valid, JSON.stringify(value));
+  assert.equal(hostV1Results[plan.method].safeParse(value).success, valid, JSON.stringify(value));
+}
+for (const [decision, valid] of [
+  [{ kind: "keep", agent: "agy" }, true],
+  [{ kind: "keep", agent: "pi" }, false],
+  [{ kind: "choose", agents: ["agy"] }, false],
+]) {
+  const value = { ...planResult, sourceAgent: "agy", decision };
   assert.equal(ajv.getSchema(planResultSchema)(value), valid, JSON.stringify(value));
   assert.equal(hostV1Results[plan.method].safeParse(value).success, valid, JSON.stringify(value));
 }

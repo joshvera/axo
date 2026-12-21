@@ -24,7 +24,7 @@ import type {
   SessionStatus,
 } from "@axo/app";
 import { AxoRpcError, sealInput, type DeviceProof } from "@axo/app";
-import { ASSET_LIMITS, ELICITATION_ERRORS, assetTypeOf, forkHarnessUnavailableSchema, hostV1Methods, type AgentKind, type Attachment, type ElicitationContent, type HostMethodParams, type HostModel, type PiCommand, type PiModel, type PiRuntime, type Sealed, type ThinkingLevel } from "@axo/protocol";
+import { supportsDraftModel, ASSET_LIMITS, ELICITATION_ERRORS, assetTypeOf, forkHarnessUnavailableSchema, hostV1Methods, type AgentKind, type Attachment, type ElicitationContent, type HostMethodParams, type HostModel, type PiCommand, type PiModel, type PiRuntime, type Sealed, type ThinkingLevel } from "@axo/protocol";
 import { AssetTransfer, assetSizeError } from "./asset-transfer.ts";
 import { safeFileName, type UploadAsset } from "./assets.ts";
 
@@ -35,6 +35,7 @@ export const CODING_AGENTS: readonly { agent: CodingAgent; label: string }[] = [
   { agent: "codex", label: "Codex" },
   { agent: "opencode", label: "OpenCode" },
   { agent: "claude-code", label: "Claude Code" },
+  { agent: "agy", label: "Antigravity" },
 ];
 const agentLabels = new Map(CODING_AGENTS.map(({ agent, label }) => [agent, label]));
 
@@ -3023,7 +3024,7 @@ export class ChatWorkbench {
 
   chooseDraftModel(scope: string, model?: PiModel, thinkingLevel?: ThinkingLevel): boolean {
     if (this.isSending || this.projectModel || this.selection?.kind !== "new" || scope !== this.draftCatalogScope) return false;
-    if (model && this.newChatAgent === "claude-code") return false;
+    if (model && !supportsDraftModel(this.newChatAgent)) return false;
     const key = this.manualModelKey;
     if (!model) this.draftModelChoices.delete(key);
     else {

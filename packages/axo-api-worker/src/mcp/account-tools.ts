@@ -170,6 +170,7 @@ function isAfterHostCursor(agent: Record<string, unknown>, hostCursor: string | 
   return sortTs < cursorTs || (sortTs === cursorTs && rawId < cursorId);
 }
 
+// Keep the legacy fallback for unprobed hosts. Only advertise agy and its deliveries from host discovery.
 const DEFAULT_MANAGED_AGENTS_CAPABILITIES = {
   version: EXTENSION_VERSION,
   harnesses: [
@@ -2348,10 +2349,9 @@ export function fleetToolDefinitions(profile: McpProfile = "all") {
           idempotencyKey: keySchema,
           harness: {
             ...idSchema,
-            description:
-              profile === "managed-agents"
-                ? "Harness ID to launch."
-                : "Omit for new project agents to use a configured project harness. Otherwise required.",
+            description: "Use a harness advertised by the target host (agy for Antigravity). " +
+              (profile === "managed-agents" ? "Required."
+                : "Omit for new project agents to use a configured project harness. Otherwise required."),
           },
           name: { type: "string", minLength: 1, maxLength: 80 },
           emoji: { type: "string", minLength: 1, maxLength: 16 },

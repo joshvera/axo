@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Project, ProjectModel } from "@axo/protocol";
+import { supportsDraftModel, type Project, type ProjectModel } from "@axo/protocol";
 import { ModelPicker } from "./model-picker.tsx";
 import { CODING_AGENTS, type Host } from "./workbench.ts";
 import { Icon } from "./icons.tsx";
@@ -104,7 +104,7 @@ function RoleModel({ title, value, onChange, host }: {
       <option value="">Inherit</option>
       {CODING_AGENTS.map(({ agent, label }) => <option key={agent} value={agent}>{label}</option>)}
     </select>
-    {value && value.agent !== "claude-code" && host
+    {value && supportsDraftModel(value.agent) && host
       ? <ModelPicker key={[host.hostId, host.hostGeneration, value.agent].join("/")}
           workbench={workbench} session={null} disabled={false} project={{ host, value, onChange }} />
       : <span className="project-model-summary">{value?.model

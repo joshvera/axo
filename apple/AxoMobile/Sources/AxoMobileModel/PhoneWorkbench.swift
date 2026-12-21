@@ -223,7 +223,7 @@ public final class PhoneWorkbench {
     agent: CodingAgent? = nil) {
     guard !isSending, selection == destination, let current,
       destination.session != nil || agent == nil || agent == newChatAgent else { return }
-    guard destination.session != nil || newChatAgent != .claudeCode || model == nil else { return }
+    guard destination.session != nil || newChatAgent.supportsDraftModel || model == nil else { return }
     let choice = model.flatMap { DraftModelChoice(model: $0, thinkingLevel: thinkingLevel) }
     guard model == nil || choice != nil else { return }
     if destination.session != nil {
