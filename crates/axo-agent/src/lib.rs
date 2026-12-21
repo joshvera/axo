@@ -8,6 +8,8 @@
 
 pub mod activity;
 #[cfg(unix)]
+pub mod antigravity;
+#[cfg(unix)]
 pub mod catalog;
 #[cfg(unix)]
 mod channel;

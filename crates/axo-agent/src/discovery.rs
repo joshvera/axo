@@ -83,13 +83,16 @@ const SYSTEM_DIRECTORIES: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 /// Every place `kind` may be, in the order they are tried. An explicit path is the only one.
 pub fn candidates(kind: AgentKind, places: &SearchPlaces) -> Vec<PathBuf> {
+    search_paths(executable_name(kind), installer_directories(kind), places)
+}
+
+pub(crate) fn search_paths(name: &str, directories: &[&str], places: &SearchPlaces) -> Vec<PathBuf> {
     if let Some(explicit) = &places.explicit {
         return vec![explicit.clone()];
     }
-    let name = executable_name(kind);
     let mut candidates: Vec<PathBuf> = places.path.iter().map(|dir| dir.join(name)).collect();
     candidates.extend(
-        installer_directories(kind)
+        directories
             .iter()
             .map(|dir| places.home.join(dir).join(name)),
     );
@@ -113,7 +116,7 @@ pub fn find(kind: AgentKind, places: &SearchPlaces) -> Result<PathBuf, Discovery
         .ok_or(DiscoveryError::NotInstalled(kind))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
@@ -244,7 +247,7 @@ pub async fn discover(
 }
 
 /// What `<executable> --version` prints on stdout, killed after `timeout`.
-async fn version_output(executable: &Path, timeout: Duration) -> io::Result<String> {
+pub(crate) async fn version_output(executable: &Path, timeout: Duration) -> io::Result<String> {
     let mut child = tokio::process::Command::new(executable)
         .arg("--version")
         .stdin(Stdio::null())
