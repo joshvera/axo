@@ -27,12 +27,45 @@ only. Never overwrite an existing entry. The owner completes Authenticate
 in [AGY's native UI](https://antigravity.google/docs/mcp/) and checks for
 `projects_get`. Keep authorization codes and tokens out of Axo.
 
-Open a fresh managed Helium Medium session after setup. With explicit
-generation approval, request only `projects_get` for the assigned project
-and verify its ID, then check a normal close and reattach. Do not restart
-the daemon. Check the tool and project ID on each Axo confirmation before
-accepting. Decline a separate request and verify no tool result. Never
-grant blanket permission or replay an indeterminate turn.
+### Isolated managed verification
+
+The server test runs the managed launch, prompt and Axo question service in
+a private temporary fixture with an empty workspace. The terminal presents
+the pending Axo question and resolves its actual ID through the normal
+confirmation path. It does not connect to the installed daemon or deliver
+a push notification. The live check uses the existing native AGY profile.
+Only proceed if the intended profile requires confirmation for every tool.
+An existing provider-side grant can bypass ACP and cannot be audited here.
+
+Rehearse with a scripted peer and a synthetic project in a terminal.
+Press Return to decline. Without the rehearsal variable this test only
+declines.
+
+```sh
+AXO_AGY_REHEARSE=interactive cargo test --offline -p axo-server --lib -- \
+  --exact agents::agy::verify::offline --nocapture
+```
+
+Only after explicit authorization for one real generation, run from an
+Axo member session with its current `AXO_SESSION_CONTEXT` and the assigned
+Axo project UUID. Substitute the UUID below. Cargo's offline flag applies
+to dependency resolution. The native AGY process makes live requests.
+
+```sh
+AXO_AGY_VERIFY_PROJECT='<assigned UUID>' cargo test --offline -p axo-server --lib -- \
+  --ignored --exact agents::agy::verify::live_projects_get --nocapture
+```
+
+The owner types the displayed `run_once <project UUID>` within 90 seconds
+to authorize a single Helium Medium prompt. When the question appears,
+verify the session, `axo/projects_get` and sole `projectId` argument.
+Only the owner should type `allow_once <question UUID>`. Any other line
+declines. A second question, mismatch, missing confirmation, or 240-second
+run timeout fails the check. Never retry an uncertain turn automatically.
+
+Success requires a human confirmation and a matching model-reported project
+ID, name and numeric revision. This checks the managed permission round trip.
+It cannot independently count remote calls or attest the MCP response.
 
 ## Opt-in single turn
 
