@@ -52,10 +52,8 @@ for line in sys.stdin:
             log("access denied")
             send(id=req["id"],error=dict(code=-32000,message="Authentication required"))
             continue
-        if os.path.exists("native-mcp"):
-            if p["mcpServers"]: log("duplicate axo registration")
-            assert p["mcpServers"]==[]
-        elif not os.path.exists("no-http"): assert p["mcpServers"]==[dict(type="http",name="axo",url="http://127.0.0.1:9/mcp",headers=[])]
+        if not p["mcpServers"]: log("missing axo registration")
+        assert p["mcpServers"]==[dict(type="http",name="axo",url="http://127.0.0.1:9/mcp",headers=[])]
         with open("inventory-context") as context:
             assert context.read()==os.environ["AXO_SESSION_CONTEXT"]
         log(m)
@@ -79,6 +77,29 @@ for line in sys.stdin:
             with open("gate","rb") as gate:gate.read(1)
         if name=="second":
             assert "role: Member" in text and "editable sentinel" not in text
+        if name.startswith("permission-"):
+            case=name.removeprefix("permission-")
+            raw=dict(ServerName="axo",ToolName="projects_get",Arguments=dict(projectId="test-project"))
+            choices=[dict(kind="reject_once",optionId="no-7"),dict(kind="allow_once",optionId="yes-9")]
+            if case=="unknown":choices[1]["kind"]="allow_always"
+            if case=="duplicate":choices[1]["optionId"]="no-7"
+            if case=="foreign":raw["ServerName"]="other"
+            send(id=name,method="session/request_permission",params=dict(
+                sessionId="other" if case=="wrong" else "native",toolCall=dict(rawInput=raw),options=choices))
+            if case=="ended":
+                with open("finish","rb") as gate:gate.read(1)
+                reply(stopReason="end_turn")
+            answer=json.loads(input())
+            expected=dict(outcome="cancelled")
+            if case in ("accept","decline"):
+                expected=dict(outcome="selected",optionId="yes-9" if case=="accept" else "no-7")
+            assert answer==dict(jsonrpc="2.0",id=name,result=dict(outcome=expected))
+            if case=="ended":continue
+            if case=="stop":
+                assert json.loads(input())["method"]=="session/cancel"
+                log("stopped")
+                reply(stopReason="cancelled")
+                continue
         if name=="lost":sys.exit()
         send(method="session/update",params=dict(sessionId="native",update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text="answer "+name))))
         reply(stopReason="end_turn")
@@ -316,8 +337,8 @@ async fn managed_agy_turns() {
     let launch = service::create(&f.core, &Principal::Person, params).await;
     let trace = fs::read_to_string(f.directory.join("agy.log")).unwrap_or_default();
     assert!(
-        !trace.contains("duplicate axo registration"),
-        "ACP redefined native axo server"
+        !trace.contains("missing axo registration"),
+        "ACP omitted axo despite saved registration"
     );
     let created = launch.unwrap();
     assert_eq!(created["agent"]["model"], "antigravity/gemini-helium");
@@ -419,4 +440,102 @@ async fn managed_agy_turns() {
         fs::read_to_string(trace).unwrap(),
         "session/new\nfirst\nsecond\nclose\nsession/load\nthird\nlost\nsession/load\n"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_agy_permissions() {
+    use axo_protocol::elicitation::{Asker, ElicitationAnswer, Reply};
+    if !scripted_peer("managed_agy_permissions") {
+        return;
+    }
+    let f = Fixture::new().await;
+    let created = create(&f, None).await.unwrap();
+    let id = SessionId::parse(created["agent"]["id"].as_str().unwrap()).unwrap();
+    f.wait_for_pi(id).await;
+    crate::ops::set_model(
+        &f.core,
+        id,
+        Some(("antigravity".into(), "gemini-helium".into())),
+        Some(ThinkingLevel::Medium),
+    )
+    .await
+    .unwrap();
+    let questions = &f.core.questions;
+    let gate = f.directory.join("finish");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
+        .unwrap();
+    for case in [
+        "withdraw",
+        "ended",
+        "accept",
+        "decline",
+        "wrong",
+        "unknown",
+        "duplicate",
+        "foreign",
+        "stop",
+    ] {
+        let text = format!("permission-{case}");
+        let (sub, _) = prompt(&f, id, &text).await;
+        if matches!(case, "accept" | "decline" | "withdraw" | "ended" | "stop") {
+            f.until("AGY permission to reach the user", || {
+                !questions.pending().is_empty()
+            })
+            .await;
+            let q = questions.pending().pop().unwrap();
+            assert_eq!(q.session_id, id);
+            assert_eq!(q.asked_by, Asker::Agent);
+            for part in ["axo", "projects_get", "test-project"] {
+                assert!(q.message.contains(part), "missing {part}");
+            }
+            let resolve = |answer| questions.resolve(f.core.as_ref(), &q.id, answer, Reply::Bare);
+            match case {
+                "accept" => {
+                    resolve(ElicitationAnswer::Accept).unwrap();
+                }
+                "decline" => {
+                    resolve(ElicitationAnswer::Decline).unwrap();
+                }
+                "ended" => {
+                    std::io::Write::write_all(&mut writer, b"x").unwrap();
+                    f.until("question withdrawn on turn completion", || {
+                        questions.pending().is_empty()
+                    })
+                    .await;
+                }
+                "withdraw" => assert!(questions.cancel(f.core.as_ref(), &q.id)),
+                _ => {
+                    assert!(crate::ops::cancel_turn(&f.core, id).await.unwrap());
+                    f.until("permission cancellation and stop", || {
+                        fs::read_to_string(f.directory.join("agy.log"))
+                            .unwrap()
+                            .contains("stopped")
+                    })
+                    .await;
+                }
+            }
+            assert!(resolve(ElicitationAnswer::Accept).is_err());
+        }
+        if case != "stop" {
+            let done = result(&f, id, &sub).await;
+            if case == "ended" {
+                // The peer ended without assistant text while the question was open.
+                assert_eq!(done.state, SubmissionState::Failed);
+                assert_eq!(done.error.unwrap().code, "incompleteTurn");
+            } else {
+                assert_eq!(done.state, SubmissionState::Completed, "{case}: {done:?}");
+            }
+        }
+        assert!(questions.pending().is_empty());
+    }
 }

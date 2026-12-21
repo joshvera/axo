@@ -19,6 +19,7 @@ pub struct Launch {
     pub transcript: PathBuf,
     pub header: PiHeader,
     pub mcp_url: String,
+    pub ask: crate::antigravity::permission::Ask,
     pub instructions: Box<dyn Fn() -> String + Send + Sync>,
 }
 
@@ -124,7 +125,7 @@ impl Installed {
                 &cwd,
                 launch.conversation.as_deref(),
                 &caps,
-                (!native).then_some(launch.mcp_url.as_str()),
+                Some(&launch.mcp_url),
             )
             .await?;
         if let Some((model, effort)) = &log.selected
@@ -134,6 +135,7 @@ impl Installed {
                 "loaded agy session did not confirm the selected model and effort",
             ));
         }
+        connection.ask = Some(launch.ask);
         Ok(Session {
             connection,
             id,
