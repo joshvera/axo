@@ -17,7 +17,23 @@ AgentKind::ALL also exposes server discovery and MCP. Keep that gated until
 axod owns headless launch, process trees, transcript storage and recovery.
 No Pi bridge, TUI, supervision or live agent selector changes.
 
-## Evidence
+## Helium Medium on agy 1.6.1
+
+For an isolated run, call `with_fresh_state` with a new directory outside the
+workspace. This restricts inherited environment variables and redirects CLI state
+and logs. Google still owns sign-in and the active plan. Clean up the directory
+after the link exits. Check the tier returned by `session/new` under
+`_meta.antigravity.tier` before assuming which quota applies.
+
+After Bound, use `set_model(Some(("antigravity", "gemini-helium")), Some("medium"), timeout)`.
+The combined CLI model ID is `gemini-helium-medium`. ACP selection uses two
+`session/set_config_option` calls, first `model`, then `thought_level`.
+Selecting only the model left effort at high in a real session. Wait for
+acceptance and `pi.state` before prompting. A partial switch fails the link.
+General catalog/UI capabilities stay off. The ignored `installed_helium_selection`
+test uses a fresh workspace and state and never prompts.
+
+## Initial checkpoint evidence
 
 - `cargo test -p axo-agent --lib -- antigravity discovery` uses an offline
   Python 3 stdio peer. The separate manual test

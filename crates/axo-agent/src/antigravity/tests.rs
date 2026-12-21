@@ -61,7 +61,12 @@ def chunk(text, session="s"):
     send(method="session/update",params=dict(sessionId=session,update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text=text))))
 init = read()
 assert init["method"] == "initialize" and init["params"] == dict(protocolVersion=1,clientCapabilities=dict())
-send(id=init["id"],result=dict(protocolVersion=1,agentInfo=dict(name="Antigravity ACP Server",version="1.6.1"),agentCapabilities=dict(loadSession=True)))
+send(id=init["id"],result=dict(protocolVersion=1,agentInfo=dict(name="Antigravity ACP Server",version="1.6.1"),agentCapabilities=dict(loadSession=True,sessionCapabilities=dict(close=dict()))))
+def close():
+    req=read()
+    assert req["method"]=="session/close" and req["params"]==dict(sessionId="s")
+    send(id=req["id"],result=dict())
+    assert sys.stdin.read()==""
 new = read()
 assert new["method"] == "session/new" and new["params"] == dict(cwd=os.getcwd(),mcpServers=[])
 {script}
@@ -105,7 +110,7 @@ send(id=first,result=dict(stopReason="cancelled"))
 second = prompt("next")
 assert second != first
 send(id=second,result=dict(stopReason="end_turn"))
-assert sys.stdin.read() == ""
+close()
 "#,
     )
     .await;
@@ -274,4 +279,127 @@ async fn incompatible_override_cannot_fall_back_to_installed_agent() {
         find(&places).await.unwrap_err().kind(),
         io::ErrorKind::Unsupported
     );
+}
+
+const HELIUM: (&str, &str) = ("antigravity", "gemini-helium");
+
+#[tokio::test]
+async fn selects_model_then_effort_and_checks_both_before_acceptance() {
+    let (_home, commands, mut events, task) = Fixture::start(
+        r#"
+def options(model, effort):
+    return [dict(id="model",currentValue=model, options=[dict(value="gemini-helium")]),
+            dict(id="thought_level",currentValue=effort,options=[dict(value="medium")])]
+send(id=new["id"],result=dict(sessionId="s",configOptions=options("neon","high")))
+for key, value, effort in [("model","gemini-helium","high"),("thought_level","medium","medium")]:
+    req=read()
+    assert req["method"]=="session/set_config_option"
+    assert req["params"]==dict(sessionId="s",configId=key,value=value)
+    send(id=req["id"],result=dict(configOptions=options("gemini-helium",effort)))
+close()
+"#,
+    )
+    .await;
+    assert!(matches!(
+        timeout(WAIT, events.recv()).await.unwrap(),
+        Some(AgentEvent::Bound { .. })
+    ));
+    assert_eq!(
+        commands
+            .set_model(Some(("antigravity", "missing")), Some("medium"), WAIT)
+            .await
+            .unwrap(),
+        Rejected(RejectReason::Invalid)
+    );
+    assert_eq!(
+        commands
+            .set_model(Some(HELIUM), Some("medium"), WAIT)
+            .await
+            .unwrap(),
+        Accepted
+    );
+    let Some(AgentEvent::Event { name, data, .. }) = timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("missing model confirmation")
+    };
+    assert_eq!(name, "pi.state");
+    assert_eq!(data["model"]["id"], "gemini-helium");
+    assert_eq!(data["thinkingLevel"], "medium");
+    assert_eq!(commands.shutdown(WAIT).await.unwrap(), Accepted);
+    timeout(WAIT, task).await.unwrap().unwrap();
+    assert!(events.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn a_silent_effort_fallback_ends_the_link_before_a_prompt() {
+    let (_home, commands, mut events, task) = Fixture::start(
+        r#"
+opts=[dict(id="model",currentValue="gemini-helium", options=[dict(value="gemini-helium")]),
+      dict(id="thought_level",currentValue="high",options=[dict(value="medium")])]
+send(id=new["id"],result=dict(sessionId="s",configOptions=opts))
+for _ in range(2):
+    req=read()
+    send(id=req["id"],result=dict(configOptions=opts))
+assert sys.stdin.read()==""
+"#,
+    )
+    .await;
+    assert!(matches!(
+        timeout(WAIT, events.recv()).await.unwrap(),
+        Some(AgentEvent::Bound { .. })
+    ));
+    assert!(
+        commands
+            .set_model(Some(HELIUM), Some("medium"), WAIT)
+            .await
+            .is_err()
+    );
+    timeout(WAIT, task).await.unwrap().unwrap();
+    assert!(
+        matches!(events.recv().await,Some(AgentEvent::LinkFailed{reason}) if reason.contains("did not confirm"))
+    );
+    assert!(events.recv().await.is_none());
+}
+
+#[tokio::test]
+#[ignore = "manual, opens and closes a real isolated agy session without prompting"]
+async fn installed_helium_selection() {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = Fixture(crate::test_directory());
+    let workspace = root.0.join("work");
+    fs::create_dir(&workspace).unwrap();
+    let installed = discover(&home)
+        .await
+        .unwrap()
+        .with_fresh_state(&root.0.join("state"))
+        .unwrap();
+    let (commands, requests) = command_channel();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        installed
+            .run(&workspace, requests, |event| tx.send(event).is_ok())
+            .await
+    });
+    let wait = Duration::from_secs(50);
+    let bound = timeout(wait, events.recv()).await.unwrap();
+    assert!(matches!(bound, Some(AgentEvent::Bound { .. })), "{bound:?}");
+    assert_eq!(
+        commands
+            .set_model(Some(HELIUM), Some("medium"), wait)
+            .await
+            .unwrap(),
+        Accepted
+    );
+    let Some(AgentEvent::Event { name, data, .. }) = timeout(WAIT, events.recv()).await.unwrap()
+    else {
+        panic!("missing model confirmation")
+    };
+    assert_eq!(name, "pi.state");
+    assert_eq!(data["model"]["id"], "gemini-helium");
+    assert_eq!(data["thinkingLevel"], "medium");
+    eprintln!("confirmed {data}");
+    assert_eq!(commands.shutdown(WAIT).await.unwrap(), Accepted);
+    timeout(wait, task).await.unwrap().unwrap();
+    let last = events.recv().await;
+    assert!(last.is_none(), "{last:?}");
 }

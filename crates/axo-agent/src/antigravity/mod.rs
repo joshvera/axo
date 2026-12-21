@@ -33,6 +33,7 @@ pub const CAPABILITIES: Capabilities = Capabilities {
 #[derive(Debug)]
 pub struct Installed {
     executable: PathBuf,
+    state_directory: Option<PathBuf>,
     pub version: AgentVersion,
 }
 
@@ -61,11 +62,20 @@ async fn find(places: &SearchPlaces) -> io::Result<Installed> {
         ))?;
     Ok(Installed {
         executable,
+        state_directory: None,
         version,
     })
 }
 
 impl Installed {
+    /// Use a private, freshly created Gemini directory. The caller owns its lifetime.
+    pub fn with_fresh_state(mut self, directory: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(directory)?;
+        self.state_directory = Some(directory.canonicalize()?);
+        Ok(self)
+    }
+
     pub fn executable(&self) -> &Path {
         &self.executable
     }
@@ -100,7 +110,7 @@ impl Installed {
         let cwd = cwd.canonicalize()?;
         let mut connection = Connection::spawn(self, &cwd)?;
         let outcome = async {
-            connection.initialize(self.version).await?;
+            let capabilities = connection.initialize(self.version).await?;
             let session = connection.new_session(&cwd).await?;
             if !report(AgentEvent::Bound {
                 agent_session_id: session.clone(),
@@ -119,7 +129,11 @@ impl Installed {
                     data: event.data,
                 })
             };
-            drive(&mut connection, &session, requests, &mut publish).await
+            drive(&mut connection, &session, requests, &mut publish).await?;
+            if capabilities["sessionCapabilities"]["close"].is_object() {
+                connection.close_session(&session).await?;
+            }
+            Ok(())
         }
         .await;
         let closed = connection.close().await;
@@ -224,6 +238,21 @@ async fn drive(
                         } else {
                             Rejected(Idle)
                         }
+                    }
+                    Action::SetModel { .. } if active.is_some() => Rejected(Busy),
+                    Action::SetModel {
+                        model: Some((provider, model)),
+                        thinking_level: Some(effort),
+                    } if provider == NAME && connection.offers("model", &model) => {
+                        // Changing model can reset the effort and its allowed values.
+                        // A partial or unconfirmed switch must end this link before another turn.
+                        connection
+                            .configure(&mut id, session, &model, &effort)
+                            .await?;
+                        if !publish(events::pi_state(NAME, &model, &effort)) {
+                            return Ok(());
+                        }
+                        Accepted
                     }
                     Action::SetModel { .. } | Action::ResumeTurn => Rejected(Invalid),
                 };

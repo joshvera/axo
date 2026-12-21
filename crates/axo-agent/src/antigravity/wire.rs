@@ -36,18 +36,35 @@ pub struct Connection {
     child: Child,
     reader: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    options: Value,
 }
 
 impl Connection {
     pub fn spawn(installed: &Installed, cwd: &Path) -> io::Result<Self> {
-        let mut child = Command::new(installed.executable())
-            .args([
-                "acp",
-                "--stdio",
-                "--sandbox",
-                "--disable-telemetry",
-                "--include-default-customizations=false",
-            ])
+        let mut command = Command::new(installed.executable());
+        if installed.state_directory.is_some() {
+            command.env_clear();
+            for key in ["HOME", "USER", "PATH", "LANG", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+        command.args([
+            "acp",
+            "--stdio",
+            "--sandbox",
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+        ]);
+        if let Some(directory) = &installed.state_directory {
+            command
+                .arg("--gemini-dir")
+                .arg(directory)
+                .arg("--cli_log_file")
+                .arg(directory.join("acp.log"));
+        }
+        let mut child = command
             .current_dir(cwd)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -59,6 +76,7 @@ impl Connection {
             child,
             reader,
             partial: vec![],
+            options: Value::Null,
         })
     }
 
@@ -177,10 +195,70 @@ impl Connection {
                 json!({"cwd":cwd.to_str().ok_or(io::ErrorKind::InvalidInput)?,"mcpServers":[]}),
             )
             .await?;
+        self.options = result["configOptions"].clone();
         result["sessionId"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .ok_or_else(invalid)
+    }
+
+    fn option(&self, key: &str) -> Option<&Value> {
+        self.options
+            .as_array()?
+            .iter()
+            .find(|entry| entry["id"] == key)
+    }
+
+    pub fn offers(&self, key: &str, value: &str) -> bool {
+        self.option(key)
+            .and_then(|entry| entry["options"].as_array())
+            .is_some_and(|choices| choices.iter().any(|choice| choice["value"] == value))
+    }
+
+    pub async fn configure(
+        &mut self,
+        id: &mut u64,
+        session: &str,
+        model: &str,
+        effort: &str,
+    ) -> io::Result<()> {
+        for (key, value) in [("model", model), ("thought_level", effort)] {
+            if !self.offers(key, value) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "agy does not offer the requested setting",
+                ));
+            }
+            *id += 1;
+            let result = self
+                .request(
+                    *id,
+                    "session/set_config_option",
+                    json!({
+                        "sessionId":session,"configId":key,"value":value
+                    }),
+                )
+                .await?;
+            self.options = result["configOptions"].clone();
+            if self
+                .option(key)
+                .is_none_or(|entry| entry["currentValue"] != value)
+                || self
+                    .option("model")
+                    .is_none_or(|entry| entry["currentValue"] != model)
+            {
+                return Err(io::Error::other(
+                    "agy did not confirm the requested model and effort",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn close_session(&mut self, session: &str) -> io::Result<()> {
+        self.request(0, "session/close", json!({"sessionId":session}))
+            .await?;
+        Ok(())
     }
 }
