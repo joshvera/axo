@@ -60,6 +60,8 @@ pub struct RexBlockProcess {
     pub child_name: Option<String>,
     pub child_cwd: Option<PathBuf>,
     pub foreground_pid: Option<u32>,
+    pub foreground_name: Option<String>,
+    pub foreground_cwd: Option<PathBuf>,
     pub exited: bool,
 }
 
@@ -413,7 +415,9 @@ impl RexClient {
             child_pid: child.as_ref().and_then(|c| c.pid),
             child_name: child.as_ref().and_then(|c| c.name.clone()),
             child_cwd: child.and_then(|c| c.cwd),
-            foreground_pid: fg.and_then(|f| f.pid),
+            foreground_pid: fg.as_ref().and_then(|f| f.pid),
+            foreground_name: fg.as_ref().and_then(|f| f.name.clone()),
+            foreground_cwd: fg.and_then(|f| f.cwd),
             exited: parsed.last_exit.is_some(),
         })
     }

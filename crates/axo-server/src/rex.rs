@@ -175,6 +175,8 @@ pub(crate) async fn reconcile(core: &Arc<Core>, client: &RexClient) -> io::Resul
     }
 
     let open = core.store.call(|db| axo_store::read_open_sessions(db)).await?;
+    let mut bound_blocks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut unbound_sessions: Vec<(SessionId, AgentKind, PathBuf)> = Vec::new();
     for stored in open {
         let Ok(row) = core
             .store
@@ -184,9 +186,11 @@ pub(crate) async fn reconcile(core: &Arc<Core>, client: &RexClient) -> io::Resul
             continue;
         };
         let Some(block_id) = row.rex_block_id.clone() else {
+            unbound_sessions.push((stored.id, row.agent, row.folder));
             continue;
         };
         if let Some((rex_session_id, rex_session_label, window_id)) = live_blocks.get(&block_id) {
+            bound_blocks.insert(block_id.clone());
             if let Some(wid) = window_id {
                 core.rex.remember_window(wid, stored.id);
             }
@@ -213,9 +217,123 @@ pub(crate) async fn reconcile(core: &Arc<Core>, client: &RexClient) -> io::Resul
                 .call(move |db| axo_store::detach_session_rex_block(db, stored.id))
                 .await;
             core.publish_rex_attachment_change(stored.id, AttachmentState::Detached, None, None);
+            unbound_sessions.push((stored.id, row.agent, row.folder));
         }
     }
+
+    // Discover already-running coding agents in live Rex blocks that are not yet bound to any
+    // Axo Session (for example, tabs opened before hooks were installed or outside Axo).
+    for (block_id, (rex_session_id, rex_session_label, window_id)) in live_blocks {
+        if bound_blocks.contains(&block_id) {
+            continue;
+        }
+        let Ok(proc_info) = client.block_process(&block_id).await else {
+            continue;
+        };
+        if proc_info.exited {
+            continue;
+        }
+        let Some(agent) = detect_agent_from_process(&proc_info) else {
+            continue;
+        };
+        let cwd = proc_info
+            .foreground_cwd
+            .clone()
+            .or_else(|| proc_info.child_cwd.clone())
+            .unwrap_or_else(|| core.home.clone());
+        let canon_cwd = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+
+        // Prefer matching an existing unbound open Session with the same (agent, folder).
+        let matched_idx = unbound_sessions.iter().position(|(_, a, f)| {
+            *a == agent && std::fs::canonicalize(f).unwrap_or_else(|_| f.clone()) == canon_cwd
+        });
+        let attachment = RexAttachment {
+            block_id: Some(block_id.clone()),
+            session_id: Some(rex_session_id.clone()),
+            session_label: rex_session_label.clone(),
+            window_id: window_id.clone(),
+        };
+        let session_id = if let Some(idx) = matched_idx {
+            let (sid, _, _) = unbound_sessions.remove(idx);
+            let att = attachment.clone();
+            if core
+                .store
+                .call(move |db| axo_store::set_session_rex_attachment(db, sid, &att))
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            sid
+        } else {
+            let conv = format!("rex:{block_id}");
+            let default_name = axo_protocol::folder_name(&cwd).unwrap_or_else(|| "Session".into());
+            let cwd_owned = cwd.clone();
+            let att = attachment.clone();
+            let Ok((sid, _)) = core
+                .store
+                .call(move |db| {
+                    axo_store::upsert_adopted_session(
+                        db,
+                        &AdoptedSession {
+                            agent,
+                            conversation: &conv,
+                            folder: &cwd_owned,
+                            name: &default_name,
+                            manual_name: None,
+                            transcript: None,
+                            attachment: &att,
+                        },
+                    )
+                })
+                .await
+            else {
+                continue;
+            };
+            sid
+        };
+
+        if let Some(pid) = proc_info.child_pid
+            && let Some(identity) = ProcessIdentity::of(pid)
+        {
+            core.rex_blocks
+                .register(identity, block_id.clone(), session_id);
+        }
+        if let Some(wid) = &window_id {
+            core.rex.remember_window(wid, session_id);
+        }
+        core.publish_adopted_session(session_id).await;
+        log::info!(
+            "event=rex.block_discovered session_id={session_id} block_id={block_id} agent={agent}"
+        );
+    }
     Ok(())
+}
+
+/// Identifies a known coding agent harness from a live Rex block's foreground or child process.
+fn detect_agent_from_process(proc_info: &axo_rex::RexBlockProcess) -> Option<AgentKind> {
+    for candidate in [
+        proc_info.foreground_name.as_deref(),
+        proc_info.child_name.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let lower = candidate.to_ascii_lowercase();
+        if lower == "claude" || lower.starts_with("claude-") {
+            return Some(AgentKind::ClaudeCode);
+        }
+        if lower == "codex" || lower.starts_with("codex-") {
+            return Some(AgentKind::Codex);
+        }
+        if lower == "agy" || lower.starts_with("agy-") {
+            return Some(AgentKind::Agy);
+        }
+        if lower == "pi" {
+            return Some(AgentKind::Pi);
+        }
+    }
+    None
 }
 
 async fn apply_rex_event(core: &Arc<Core>, event: RexServerEvent) {
