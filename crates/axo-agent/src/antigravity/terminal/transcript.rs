@@ -142,6 +142,22 @@ struct ToolCall {
     args: serde_json::Value,
 }
 
+impl ToolCall {
+    // The transcript describes work AGY already performed. Native tools
+    // have opaque arguments. Only the provider's call/result framing matters.
+    fn valid_record(&self) -> bool {
+        if self.name == "call_mcp_tool" {
+            return crate::antigravity::permission::question(&self.args).is_some();
+        }
+        self.args.is_object()
+            && self.name.starts_with(|c: char| c.is_ascii_lowercase())
+            && self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }
+}
+
 fn steps(
     mut reader: impl BufRead,
     mut observe: impl FnMut(Step) -> io::Result<()>,
@@ -237,7 +253,7 @@ impl<'a> Exchange<'a> {
         if step.status != "DONE" {
             return Err(invalid("unfinished transcript step"));
         }
-        // AGY 1.6.1 records one opaque GENERIC result per Axo MCP call.
+        // AGY 1.6.1 records one opaque GENERIC result per native or MCP call.
         // These rows never authorize a tool or provide the assistant reply.
         if !step.tool_calls.is_empty() && step.kind != "PLANNER_RESPONSE" {
             return Err(invalid("misplaced tool calls"));
@@ -276,12 +292,8 @@ impl<'a> Exchange<'a> {
                     && step.model.as_deref() == Some(self.cli_id) =>
             {
                 if !step.tool_calls.is_empty() {
-                    for call in &step.tool_calls {
-                        if call.name != "call_mcp_tool"
-                            || crate::antigravity::permission::question(&call.args).is_none()
-                        {
-                            return Err(invalid("unknown tool call"));
-                        }
+                    if !step.tool_calls.iter().all(ToolCall::valid_record) {
+                        return Err(invalid("invalid tool call record"));
                     }
                     self.pending_results = step.tool_calls.len();
                     self.answer = None;
@@ -456,6 +468,63 @@ mod tests {
         for cursor in [0, 2, 3, 4, 5] {
             assert!(exchange(&bytes[..], "a", Some(cursor)).is_err());
         }
+    }
+
+    #[test]
+    fn native_and_mcp_batches_are_intermediate_steps_even_after_resume() {
+        let read = ToolCall {
+            name: "read_file".into(),
+            args: serde_json::json!({"Path": "/workspace/README.md"}),
+        };
+        let lookup = ToolCall {
+            name: "call_mcp_tool".into(),
+            args: serde_json::json!({
+                "ServerName": "axo", "ToolName": "agents_list", "Arguments": {}
+            }),
+        };
+        let run = ToolCall {
+            name: "run_command".into(),
+            args: serde_json::json!({"CommandLine": "pwd", "WaitMsBeforeAsync": 100}),
+        };
+        let batch = |i, calls| Step {
+            content: None,
+            tool_calls: calls,
+            ..planner(i, "")
+        };
+        let result = |i| Step {
+            kind: "GENERIC".into(),
+            model: None,
+            ..planner(i, "private tool output")
+        };
+        let mut steps = vec![
+            user(0, "old"),
+            planner(1, "old answer"),
+            user(2, "check"),
+            batch(3, vec![read.clone(), lookup, read.clone()]),
+            result(4),
+            result(5),
+            result(6),
+            batch(7, vec![run, read]),
+            result(8),
+            result(9),
+            planner(10, "new answer"),
+        ];
+        let check = |rows: &[Step]| exchange(&records(rows)[..], "check", Some(1));
+        assert_eq!(check(&steps).unwrap(), (10, "new answer".into()));
+        assert!(check(&steps[..10]).is_err(), "tool output is not a reply");
+        let mut missing = steps.clone();
+        missing.remove(5);
+        assert!(check(&missing).is_err(), "incomplete first batch");
+        let mut missing = steps.clone();
+        missing.remove(9);
+        assert!(check(&missing).is_err(), "answer before last result");
+        for name in ["", "read file", "call_mcp_tool ", "1read", "read_file\n"] {
+            let mut malformed = steps.clone();
+            malformed[3].tool_calls[0].name = name.into();
+            assert!(check(&malformed).is_err(), "invalid tool name {name:?}");
+        }
+        steps[3].tool_calls[0].args = serde_json::Value::Null;
+        assert!(check(&steps).is_err(), "malformed native call");
     }
 
     #[test]

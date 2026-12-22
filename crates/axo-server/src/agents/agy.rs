@@ -192,7 +192,10 @@ if "--no-server" in sys.argv:
             assert decision.get("decision")==expected, decision
             if case=="accept":
                 assert event(hookEventName="PreToolUse",toolCall=call,**data)["decision"]=="deny"
-                step("MODEL","PLANNER_RESPONSE",None,tool_calls=[dict(name=call["name"],args=call["args"])])
+                step("MODEL","PLANNER_RESPONSE",None,tool_calls=[
+                    dict(name="read_file",args=dict(Path="README.md")),
+                    dict(name=call["name"],args=call["args"])])
+                step("MODEL","GENERIC","private file contents")
                 step("MODEL","GENERIC","private project details")
                 event(hookEventName="PreInvocation",invocationNum=1,**data)
             data["conversationId"]=conversation

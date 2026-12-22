@@ -35,8 +35,9 @@ alongside the pane.
 - A fully idle `Stop` and matching provider transcript establish a final text
   reply. On cancellation Axo waits for the provider outcome. Missing or
   ambiguous evidence never triggers automatic replay. The reader accepts
-  a conservative subset of provider records. Observed Axo MCP calls require
-  a completed `GENERIC` record per call and a later final planner answer.
+  a conservative subset of provider records. A batch can contain both
+  native tools and Axo MCP calls. Each call requires a completed `GENERIC`
+  record followed by a final planner answer after the entire batch.
   Tool output alone never provides that answer. Unknown steps can leave
   the result indeterminate.
 - A private `--add-dir` supplies [hooks](https://antigravity.google/docs/hooks/?tab=cli).
@@ -67,7 +68,9 @@ abrupt daemon loss during a prompt preserved the conversation. The next
 prompt ran once without replaying the interrupted input. A pending question
 survived repeated idle reports and was withdrawn when its helper exited.
 
-Rex attaches to the existing pane. Phone and web clients send prompts
+Rex attaches to the existing pane. The viewer exits when that process
+ends. After a restart, reconnect with `axo attach <session-id>` and check
+the existing conversation before sending work. Phone and web clients send prompts
 through `axo.remote.session.prompt` and read Axo history. Changing clients
 leaves the same AGY process in charge. A scripted test enters text through
 the attachment, sends the remote request while still attached, detaches
