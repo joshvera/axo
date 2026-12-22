@@ -1,6 +1,6 @@
 //! A phone response applies to the open hook socket for exactly one Axo MCP call.
 use crate::antigravity::permission::{self, Ask};
-use crate::antigravity::terminal::{CLI_MODEL, hooks};
+use crate::antigravity::terminal::hooks;
 use axo_protocol::elicitation::{ElicitationAction, TIMEOUT_MS};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
@@ -41,6 +41,7 @@ impl Approvals {
         socket: UnixStream,
         frame: &Value,
         session: &str,
+        cli_model: &str,
         input: Option<&str>,
     ) -> io::Result<()> {
         let call = &frame["toolCall"];
@@ -68,7 +69,7 @@ impl Approvals {
                 .get("rootConversationId")
                 .is_none_or(|root| root == session)
             && frame["lastUserInput"] == input
-            && frame["modelName"] == CLI_MODEL
+            && frame["modelName"] == cli_model
             && args.as_object().is_some_and(|raw| raw.len() == 3)
             && self.pending.is_none()
             && self.used.insert(id.to_owned())

@@ -38,12 +38,22 @@ pub(super) async fn native_axo(
     cwd: &std::path::Path,
     launch: &Launch,
 ) -> io::Result<bool> {
+    let output = inventory(installed, cwd, &launch.environment, &["mcp", "list"]).await?;
+    registration(&output, &launch.mcp_url)
+}
+
+pub(super) async fn inventory(
+    installed: &Installed,
+    cwd: &std::path::Path,
+    environment: &[(&'static str, PathBuf)],
+    args: &[&str],
+) -> io::Result<String> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
     let mut child = tokio::process::Command::new(installed.executable())
-        .args(["mcp", "list"])
+        .args(args)
         .current_dir(cwd)
-        .envs(launch.environment.iter().map(|(key, value)| (key, value)))
+        .envs(environment.iter().map(|(key, value)| (key, value)))
         .env("PWD", cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -57,9 +67,9 @@ pub(super) async fn native_axo(
         let stdout = child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?;
         stdout.take(LIMIT).read_to_string(&mut output).await?;
         if output.len() >= LIMIT as usize || !child.wait().await?.success() {
-            return Err(io::Error::other("agy MCP inventory unavailable"));
+            return Err(io::Error::other("agy CLI inventory unavailable"));
         }
-        registration(&output, &launch.mcp_url)
+        Ok(output)
     })
     .await?
 }

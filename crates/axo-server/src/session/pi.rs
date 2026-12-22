@@ -416,6 +416,27 @@ fn launch(core: &Core, request: LaunchRequest, in_flight: LaunchInFlight) -> io:
     })
 }
 
+/// Keep a local opt-in outside the workspace and the session tree mirrored to peers.
+/// Selection and conversation identity still come from the durable session.
+pub(crate) fn native_agy(core: &Core, id: axo_protocol::SessionId) -> io::Result<bool> {
+    if axo_agent::antigravity::terminal::enabled() {
+        return Ok(true);
+    }
+    let directory = core.pi_directories.bridges.with_file_name("agy-terminal");
+    match directory.symlink_metadata() {
+        Ok(entry) if entry.is_dir() => {}
+        Ok(_) => return Err(io::Error::other("invalid AGY terminal directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    match directory.join(id.to_string()).symlink_metadata() {
+        Ok(entry) if entry.is_file() && entry.len() == 0 => Ok(true),
+        Ok(_) => Err(io::Error::other("invalid AGY terminal marker")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 async fn launch_agy(
     core: Arc<Core>,
     request: ServedRequest,
@@ -428,7 +449,7 @@ async fn launch_agy(
     let mut environment = session_agent_environment(&core, id);
     environment.push(("AXO_SESSION_ID", request.session_uuid.clone().into()));
     environment.push(("AXO_PANE_ID", request.pane_id.into()));
-    let native = axo_agent::antigravity::terminal::enabled();
+    let native = native_agy(&core, id)?;
     // Binding happens before spawn. A retry after spawn failure must reuse the
     // persisted conversation even if the in-memory row has not been updated.
     let conversation = if native && request.conversation.is_none() {

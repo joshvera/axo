@@ -10,6 +10,14 @@ use std::{fs, os::unix::fs::PermissionsExt};
 
 const PEER: &str = r#"#!/usr/bin/env python3
 import os, json, sys
+if sys.argv[1:]==["models"]:
+    if os.path.exists("missing-profile"):
+        print("gemini-helium-high\tGemini Helium (High)")
+        sys.exit()
+    print("gemini-helium-medium\tGemini Helium (Medium)")
+    print("gemini-helium-low\tGemini Helium (Low)")
+    print("gemini-4-neon-high\tGemini Neon (High)")
+    sys.exit()
 if sys.argv[1:]==["--version"]:
     print("1.6.1")
     sys.exit()
@@ -33,7 +41,8 @@ if sys.argv[1:]==["mcp","list"]:
     sys.exit()
 def log(value):
     with open("agy.log","a") as file: print(value,file=file)
-native = os.getenv("AXO_AGY_NATIVE_TERMINAL")=="1"
+profile=os.path.exists("session-profile")
+native = os.getenv("AXO_AGY_NATIVE_TERMINAL")=="1" or profile
 conversation="native"
 if native:
     import uuid
@@ -45,7 +54,10 @@ if "--no-server" in sys.argv:
     assert "--disable-telemetry" not in sys.argv
     def arg(name):
         return sys.argv[sys.argv.index(name)+1]
-    assert arg("-r")==conversation and arg("--model")=="gemini-helium-medium" and arg("--effort")=="medium"
+    expected=Path("session-profile").read_text() if profile else "gemini-helium-medium"
+    family,effort=expected.rsplit("-",1)
+    label={"gemini-helium":"Gemini Helium","gemini-4-neon":"Gemini Neon"}[family]+" ("+effort.capitalize()+")"
+    assert arg("-r")==conversation and arg("--model")==expected and arg("--effort")==effort
     hooks=Path(arg("--add-dir"))/".agents/hooks.json"
     config=json.loads(hooks.read_text())["axo"]
     settings=json.loads(arg("--settings"))
@@ -68,13 +80,15 @@ if "--no-server" in sys.argv:
                 Path("withdrawn").touch()
                 return None
             return json.loads(s.makefile().read())
-    def status(state,model="Gemini Helium (Medium)"):
-        event(conversation_id=conversation,agent_state=state,model=dict(id=model,effort="medium"))
-    def step(source,kind,text):
+    def status(state,model=label):
+        event(conversation_id=conversation,agent_state=state,model=dict(id=model,effort=effort))
+    def step(source,kind,text,**extra):
         idx=len(path.read_text().splitlines()) if path.exists() else 0
         with path.open("a") as file:
-            print(json.dumps(dict(step_index=idx,source=source,type=kind,content=text,
-                status="DONE",model=arg("--model"))),file=file)
+            record=dict(step_index=idx,source=source,type=kind,status="DONE",**extra)
+            if text is not None:record["content"]=text
+            if kind=="PLANNER_RESPONSE":record["model"]=arg("--model")
+            print(json.dumps(record),file=file)
         # Keep a stale display transcript beside the full log across restart.
         if idx == 0:
             path.with_name("transcript.jsonl").write_bytes(path.read_bytes())
@@ -93,6 +107,10 @@ if "--no-server" in sys.argv:
         step("MODEL","PLANNER_RESPONSE","old answer")
     tty.setraw(0)
     print("Native AGY pane",flush=True)
+    if Path("wrong-model").exists():
+        with open("wrong-model","rb") as gate:gate.read(1)
+        status("idle","Neon")
+        signal.pause()
     status("idle","Neon")
     if Path("hold-bind").exists():
         with open("hold-bind","rb") as gate:gate.read(1)
@@ -174,6 +192,9 @@ if "--no-server" in sys.argv:
             assert decision.get("decision")==expected, decision
             if case=="accept":
                 assert event(hookEventName="PreToolUse",toolCall=call,**data)["decision"]=="deny"
+                step("MODEL","PLANNER_RESPONSE",None,tool_calls=[dict(name=call["name"],args=call["args"])])
+                step("MODEL","GENERIC","private project details")
+                event(hookEventName="PreInvocation",invocationNum=1,**data)
             data["conversationId"]=conversation
             if case=="restart":signal.pause()
             if case=="stop":
@@ -196,9 +217,10 @@ def reply(**values):
 model,level="neon","high"
 def options():
     models=[dict(value="neon")]
+    if profile:models.append(dict(value="gemini-4-neon"))
     if not os.path.exists("no-helium"):models.append(dict(value="gemini-helium"))
     return [dict(id="model",currentValue=model,options=models),
-            dict(id="thought_level",currentValue=level,options=[dict(value="medium"),dict(value="high")])]
+            dict(id="thought_level",currentValue=level,options=[dict(value="medium"),dict(value="high")]+([dict(value="low")] if profile else []))]
 for line in sys.stdin:
     req=json.loads(line)
     m=req["method"]
@@ -223,8 +245,10 @@ for line in sys.stdin:
         log(m)
         if m=="session/new":reply(sessionId=conversation,configOptions=options())
         else:
-            assert p["sessionId"]=="native"
-            model,level="gemini-helium",("high" if os.path.exists("drift") else "medium")
+            assert p["sessionId"]==conversation
+            if profile:
+                with open("session-profile") as saved:model,level=saved.read().rsplit("-",1)
+            else:model,level="gemini-helium",("high" if os.path.exists("drift") else "medium")
             reply(configOptions=options())
     elif m=="session/set_config_option":
         if p["configId"]=="model":model=p["value"]
@@ -323,6 +347,10 @@ async fn result(f: &Fixture, id: SessionId, sub: &Submission) -> Submission {
 }
 
 fn scripted_peer(test: &str) -> bool {
+    scripted_peer_with_default(test, test.starts_with("terminal::"))
+}
+
+fn scripted_peer_with_default(test: &str, terminal_default: bool) -> bool {
     // Isolate executable discovery without mutating the test process environment.
     if std::env::var_os("AXO_TEST_AGY_WORKER").is_none() {
         let root = crate::test_support::test_directory("agy-peer");
@@ -344,7 +372,10 @@ fn scripted_peer(test: &str) -> bool {
         }
         let status = command
             .env("AXO_TEST_AGY_WORKER", "1")
-            .env("AXO_AGY_NATIVE_TERMINAL", if native { "1" } else { "0" })
+            .env(
+                "AXO_AGY_NATIVE_TERMINAL",
+                if terminal_default { "1" } else { "0" },
+            )
             .env("AXO_AGY_EXECUTABLE", &peer)
             .args(["--exact", &format!("agents::agy::{test}"), "--nocapture"])
             .status()

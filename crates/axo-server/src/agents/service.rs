@@ -1010,12 +1010,12 @@ pub(crate) async fn prompt(
 
     // A queued prompt may outlive the caller waiting for its receipt. Reject
     // invalid terminal syntax before the submission becomes durable.
-    if axo_agent::antigravity::terminal::enabled()
-        && core
-            .catalog
-            .record(session_id)
-            .is_some_and(|r| r.agent == axo_agent::AgentKind::Agy)
+    if core
+        .catalog
+        .record(session_id)
+        .is_some_and(|r| r.agent == axo_agent::AgentKind::Agy)
         && !axo_agent::antigravity::terminal::valid_input(&params.text)
+        && !matches!(crate::session::pi::native_agy(core, session_id), Ok(false))
     {
         return Err(ManagedError::new(
             ErrorCode::Unsupported,

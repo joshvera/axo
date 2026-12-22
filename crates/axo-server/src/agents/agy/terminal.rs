@@ -289,6 +289,173 @@ async fn native_terminal_classifies_malformed_mcp_calls_as_denied() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_terminal_adoption_requires_a_saved_selection() {
+    if !super::scripted_peer_with_default(
+        "terminal::native_terminal_adoption_requires_a_saved_selection",
+        false,
+    ) {
+        return;
+    }
+    let mut f = Fixture::new().await;
+    fs::write(f.directory.join("native-mcp"), "").unwrap();
+    fs::write(f.directory.join("session-profile"), "gemini-helium-medium").unwrap();
+    let created = create(&f, None).await.unwrap();
+    let id = SessionId::parse(created["agent"]["id"].as_str().unwrap()).unwrap();
+    f.wait_for_pi(id).await;
+    let opt_ins = f.core.pi_directories.bridges.with_file_name("agy-terminal");
+    fs::create_dir_all(&opt_ins).unwrap();
+    fs::write(opt_ins.join(id.to_string()), "").unwrap();
+    f.restart().await;
+    let log = f.directory.join("agy.log");
+    f.until("refusal or accidental launch", || {
+        f.listed(id)
+            .is_some_and(|row| row.status == axo_protocol::SessionStatus::Unavailable)
+            || fs::read_to_string(&log).unwrap().contains("terminal ")
+    })
+    .await;
+    let trace = fs::read_to_string(log).unwrap();
+    assert!(
+        !trace.contains("terminal "),
+        "silently chose a model: {trace}"
+    );
+    crate::sessions::close(&f.core, id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_terminal_unconfirmed_start_drops_waiting_work_without_pasting() {
+    if !scripted_peer("native_terminal_unconfirmed_start_drops_waiting_work_without_pasting") {
+        return;
+    }
+    let (mut f, id) = terminal_fixture().await;
+    let mut gate = barrier(&f, "wrong-model");
+    f.restart().await;
+    let stop = axo_ipc::stop::Stop::default();
+    crate::agents::tracker::spawn_tracker(f.core.clone(), stop.clone());
+    let (sub, _) = prompt(&f, id, "never-paste").await;
+    assert_eq!(sub.state, SubmissionState::Queued);
+    std::io::Write::write_all(&mut gate, b"x").unwrap();
+    let response = service::submission(
+        &f.core,
+        &Principal::Person,
+        super::SubmissionParams {
+            agent_id: id.to_string(),
+            submission_id: sub.id.as_str().into(),
+            wait_ms: Some(20_000),
+        },
+    )
+    .await
+    .unwrap();
+    let done: super::Submission = serde_json::from_value(response["submission"].clone()).unwrap();
+    stop.stop();
+    assert_eq!(
+        done.state,
+        SubmissionState::Dropped,
+        "stranded work: {done:?}"
+    );
+    f.until("unconfirmed terminal retired", || {
+        f.listed(id)
+            .is_some_and(|row| row.status == axo_protocol::SessionStatus::Unavailable)
+    })
+    .await;
+    let trace = fs::read_to_string(f.directory.join("agy.log")).unwrap();
+    assert_eq!(trace.matches("terminal ").count(), 2, "{trace}");
+    assert!(!trace.contains("never-paste"));
+    crate::sessions::close(&f.core, id).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_terminal_resumes_only_opted_in_sessions_with_their_saved_selection() {
+    use crate::test_support::pid;
+    use axo_protocol::PaneRole;
+
+    if !super::scripted_peer_with_default(
+        "terminal::native_terminal_resumes_only_opted_in_sessions_with_their_saved_selection",
+        false,
+    ) {
+        return;
+    }
+    for (model, effort) in [
+        ("gemini-4-neon", ThinkingLevel::High),
+        ("gemini-helium", ThinkingLevel::Low),
+        ("gemini-helium", ThinkingLevel::Medium),
+    ] {
+        let mut f = Fixture::new().await;
+        fs::write(f.directory.join("native-mcp"), "").unwrap();
+        fs::write(
+            f.directory.join("session-profile"),
+            format!("{model}-{}", effort.as_str()),
+        )
+        .unwrap();
+        let mut params = create_params(&f, None);
+        params.model = Some(format!("antigravity/{model}"));
+        params.thinking_level = Some(effort);
+        let created = service::create(&f.core, &Principal::Person, params)
+            .await
+            .unwrap();
+        let id = SessionId::parse(created["agent"]["id"].as_str().unwrap()).unwrap();
+        let initial = f.listed(id).unwrap();
+        assert_eq!(
+            pid(&initial, PaneRole::Pi),
+            0,
+            "an unmarked session starts on ACP"
+        );
+        let opt_ins = f.core.pi_directories.bridges.with_file_name("agy-terminal");
+        fs::create_dir_all(&opt_ins).unwrap();
+        fs::write(opt_ins.join(id.to_string()), "").unwrap();
+        for input in ["handoff", "continued"] {
+            f.restart().await;
+            f.wait_for_pi(id).await;
+            let record = f.listed(id).unwrap();
+            assert!(
+                pid(&record, PaneRole::Pi) > 0,
+                "opted-in {model} {effort:?} must wake on a real PTY"
+            );
+            // Bound and pi.state are separate events.
+            f.until("the native model announcement", || {
+                f.listed(id)
+                    .and_then(|r| r.pi)
+                    .and_then(|pi| pi.model)
+                    .is_some()
+            })
+            .await;
+            let pi = f.listed(id).unwrap().pi.unwrap();
+            assert_eq!(pi.model.unwrap().id, model);
+            assert_eq!(pi.thinking_level, effort);
+            let (sub, _) = prompt(&f, id, input).await;
+            let done = result(&f, id, &sub).await;
+            assert_eq!(done.state, SubmissionState::Completed, "{done:?}");
+            assert_eq!(done.reply.unwrap().text, format!("answer {input}"));
+        }
+        fs::write(opt_ins.join(id.to_string()), "invalid").unwrap();
+        f.restart().await;
+        f.until("refusal or accidental ACP fallback", || {
+            f.listed(id)
+                .is_some_and(|row| row.status == axo_protocol::SessionStatus::Unavailable)
+                || fs::read_to_string(f.directory.join("agy.log"))
+                    .unwrap()
+                    .contains("session/load")
+        })
+        .await;
+        let trace = fs::read_to_string(f.directory.join("agy.log")).unwrap();
+        assert!(!trace.contains("session/load"), "fell back to ACP: {trace}");
+        fs::write(opt_ins.join(id.to_string()), "").unwrap();
+        fs::write(f.directory.join("missing-profile"), "").unwrap();
+        f.restart().await;
+        f.until("a missing native profile must prevent launch", || {
+            f.listed(id)
+                .is_some_and(|row| row.status == axo_protocol::SessionStatus::Unavailable)
+        })
+        .await;
+        crate::sessions::close(&f.core, id).await.unwrap();
+        let trace = fs::read_to_string(f.directory.join("agy.log")).unwrap();
+        assert_eq!(trace.matches("session/new").count(), 1, "{trace}");
+        assert_eq!(trace.matches("terminal ").count(), 2, "{trace}");
+        assert_eq!(trace.matches("handoff").count(), 1, "{trace}");
+        assert_eq!(trace.matches("continued").count(), 1, "{trace}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn native_terminal_catalog_matches_the_selectable_profile() {
     if !scripted_peer("native_terminal_catalog_matches_the_selectable_profile") {
         return;
@@ -714,6 +881,9 @@ async fn native_terminal_permissions() {
             assert_eq!(done.state, SubmissionState::Cancelled);
         } else {
             assert_eq!(done.state, SubmissionState::Completed, "{done:?}");
+            if case == "accept" {
+                assert_eq!(done.reply.unwrap().text, "answer permission-accept");
+            }
         }
     }
     crate::sessions::close(&f.core, id).await.unwrap();

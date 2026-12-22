@@ -17,9 +17,72 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::process::Command;
 
-const MODEL: &str = "gemini-helium";
-const EFFORT: &str = "medium";
-const CLI_MODEL: &str = "gemini-helium-medium";
+const DEFAULT_MODEL: &str = "gemini-helium";
+const DEFAULT_EFFORT: ThinkingLevel = ThinkingLevel::Medium;
+
+/// Bind the saved ACP pair to exactly one installed CLI variant. The status line
+/// reports its display label while the hooks and transcript report its CLI ID.
+struct Selection {
+    model: String,
+    effort: ThinkingLevel,
+    cli_id: String,
+    label: String,
+}
+
+impl Selection {
+    fn resolve(saved: Option<&(String, String)>, inventory: &str) -> io::Result<Self> {
+        let invalid = || io::Error::other("AGY cannot confirm the saved model and effort");
+        let (model, effort) = match saved {
+            Some((model, level)) => (
+                model.as_str(),
+                serde_json::from_value(serde_json::Value::String(level.clone()))
+                    .map_err(|_| invalid())?,
+            ),
+            None => (DEFAULT_MODEL, DEFAULT_EFFORT),
+        };
+        if model.is_empty()
+            || model.len() > 128
+            || !model
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(invalid());
+        }
+        let cli_id = format!("{model}-{}", effort.as_str());
+        let mut labels = inventory
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .filter_map(|(id, label)| (id == cli_id).then_some(label));
+        let label = labels.next().ok_or_else(invalid)?;
+        if labels.next().is_some()
+            || label.is_empty()
+            || label.len() > 256
+            || label.trim() != label
+            || label.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            model: model.into(),
+            effort,
+            cli_id,
+            label: label.into(),
+        })
+    }
+
+    fn profile(&self) -> PiModelInfo {
+        let name = self
+            .label
+            .rsplit_once(" (")
+            .map_or(self.label.as_str(), |(name, _)| name);
+        PiModelInfo {
+            provider: crate::antigravity::NAME.into(),
+            id: self.model.clone(),
+            name: name.into(),
+            thinking_levels: vec![self.effort],
+        }
+    }
+}
 
 /// Only explicitly opted-in daemons should offer the terminal profile.
 pub fn enabled() -> bool {
@@ -29,9 +92,9 @@ pub fn enabled() -> bool {
 pub(super) fn profile() -> PiModelInfo {
     PiModelInfo {
         provider: crate::antigravity::NAME.into(),
-        id: MODEL.into(),
+        id: DEFAULT_MODEL.into(),
         name: "Gemini Helium".into(),
-        thinking_levels: vec![ThinkingLevel::Medium],
+        thinking_levels: vec![DEFAULT_EFFORT],
     }
 }
 
@@ -46,6 +109,7 @@ pub fn valid_input(text: &str) -> bool {
 
 pub struct Prepared {
     pub id: String,
+    selection: Selection,
     command: Command,
     log: Log,
     hooks: hooks::Hooks,
@@ -77,13 +141,13 @@ impl Installed {
             launch.conversation.is_some(),
             launch.instructions,
         )?;
-        if let Some((model, effort)) = &log.selected
-            && (model.as_str(), effort.as_str()) != (MODEL, EFFORT)
-        {
+        if launch.conversation.is_some() && log.selected.is_none() {
             return Err(io::Error::other(
-                "the native AGY terminal requires Helium Medium",
+                "configure the AGY model and effort before adopting an existing conversation",
             ));
         }
+        let inventory = managed::inventory(self, &cwd, &launch.environment, &["models"]).await?;
+        let selection = Selection::resolve(log.selected.as_ref(), &inventory)?;
         let id = if let Some(id) = launch.conversation {
             let persisted = log.last_step;
             let (id, after) = tokio::task::spawn_blocking(move || {
@@ -104,14 +168,14 @@ impl Installed {
             let id = connection
                 .open(&cwd, None, &caps, Some(&launch.mcp_url))
                 .await?;
-            let offered = connection.offers("model", MODEL);
+            let offered = connection.offers("model", &selection.model);
             if caps["sessionCapabilities"]["close"].is_object() {
                 connection.close_session(&id).await?;
             }
             drop(standing);
             connection.close().await?;
             if !offered {
-                return Err(io::Error::other("AGY did not offer Gemini Helium"));
+                return Err(io::Error::other("AGY did not offer the selected model"));
             }
             id
         };
@@ -125,9 +189,9 @@ impl Installed {
                 "--no-server",
                 "--sandbox",
                 "--model",
-                CLI_MODEL,
+                &selection.cli_id,
                 "--effort",
-                EFFORT,
+                selection.effort.as_str(),
                 "-r",
                 &id,
             ])
@@ -138,6 +202,7 @@ impl Installed {
         hooks.configure(&mut command);
         Ok(Prepared {
             id,
+            selection,
             command,
             log,
             hooks,
@@ -158,7 +223,14 @@ impl Prepared {
         };
         Ok(Terminal {
             pty,
-            link: link::Link::new(self.id, self.log, self.hooks, terminal, self.ask),
+            link: link::Link::new(
+                self.id,
+                self.selection,
+                self.log,
+                self.hooks,
+                terminal,
+                self.ask,
+            ),
         })
     }
 }

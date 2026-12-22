@@ -46,12 +46,13 @@ pub(super) fn resume(conversation: &str, persisted: Option<u64>) -> io::Result<O
 pub(super) fn settle(
     path: &Path,
     conversation: &str,
+    cli_id: &str,
     inputs: &[String],
     after: Option<u64>,
     completed: bool,
 ) -> io::Result<(u64, Option<String>)> {
     let file = open_transcript(&home()?, path, conversation)?;
-    let mut turn = Exchange::new(inputs, after, completed);
+    let mut turn = Exchange::new(inputs, cli_id, after, completed);
     let end = scan(file, |step| turn.observe(step))?;
     turn.finish(end)
 }
@@ -130,6 +131,15 @@ struct Step {
     source: Option<String>,
     content: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+struct ToolCall {
+    name: String,
+    args: serde_json::Value,
 }
 
 fn steps(
@@ -193,19 +203,23 @@ fn matches_input(content: &str, expected: &str) -> bool {
 /// Validate the complete sequence of observed inputs, including direct in-turn
 /// steering. A planner response preceding the last input cannot answer it.
 struct Exchange<'a> {
+    cli_id: &'a str,
     inputs: std::slice::Iter<'a, String>,
     after: Option<u64>,
     matched: bool,
+    pending_results: usize,
     completed: bool,
     answer: Option<String>,
 }
 
 impl<'a> Exchange<'a> {
-    fn new(inputs: &'a [String], after: Option<u64>, completed: bool) -> Self {
+    fn new(inputs: &'a [String], cli_id: &'a str, after: Option<u64>, completed: bool) -> Self {
         Self {
+            cli_id,
             inputs: inputs.iter(),
             after,
             matched: false,
+            pending_results: 0,
             completed,
             answer: None,
         }
@@ -222,6 +236,22 @@ impl<'a> Exchange<'a> {
         }
         if step.status != "DONE" {
             return Err(invalid("unfinished transcript step"));
+        }
+        // AGY 1.6.1 records one opaque GENERIC result per Axo MCP call.
+        // These rows never authorize a tool or provide the assistant reply.
+        if !step.tool_calls.is_empty() && step.kind != "PLANNER_RESPONSE" {
+            return Err(invalid("misplaced tool calls"));
+        }
+        if self.pending_results > 0 {
+            if step.kind != "GENERIC"
+                || step.source.as_deref() != Some("MODEL")
+                || step.model.as_deref().is_some_and(|m| m != self.cli_id)
+                || step.content.is_none()
+            {
+                return Err(invalid("unconfirmed tool result"));
+            }
+            self.pending_results -= 1;
+            return Ok(());
         }
         match step.kind.as_str() {
             "SYSTEM_MESSAGE" => {}
@@ -243,8 +273,20 @@ impl<'a> Exchange<'a> {
             "PLANNER_RESPONSE"
                 if self.matched
                     && step.source.as_deref() == Some("MODEL")
-                    && step.model.as_deref() == Some(crate::antigravity::terminal::CLI_MODEL) =>
+                    && step.model.as_deref() == Some(self.cli_id) =>
             {
+                if !step.tool_calls.is_empty() {
+                    for call in &step.tool_calls {
+                        if call.name != "call_mcp_tool"
+                            || crate::antigravity::permission::question(&call.args).is_none()
+                        {
+                            return Err(invalid("unknown tool call"));
+                        }
+                    }
+                    self.pending_results = step.tool_calls.len();
+                    self.answer = None;
+                    return Ok(());
+                }
                 let content = step
                     .content
                     .filter(|s| !s.trim().is_empty())
@@ -281,7 +323,7 @@ mod tests {
         after: Option<u64>,
     ) -> io::Result<(u64, String)> {
         let inputs = [input.to_owned()];
-        let mut turn = Exchange::new(&inputs, after, true);
+        let mut turn = Exchange::new(&inputs, "gemini-helium-medium", after, true);
         let end = steps(reader, |step| turn.observe(step))?;
         let (index, text) = turn.finish(end)?;
         Ok((index, text.unwrap()))
@@ -289,7 +331,7 @@ mod tests {
 
     fn read_reply(file: File, input: &str, after: Option<u64>) -> io::Result<(u64, String)> {
         let inputs = [input.to_owned()];
-        let mut turn = Exchange::new(&inputs, after, true);
+        let mut turn = Exchange::new(&inputs, "gemini-helium-medium", after, true);
         let end = scan(file, |step| turn.observe(step))?;
         let (index, text) = turn.finish(end)?;
         Ok((index, text.unwrap()))
@@ -303,6 +345,7 @@ mod tests {
             source: Some("USER_EXPLICIT".into()),
             content: Some(format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>")),
             model: None,
+            tool_calls: vec![],
         }
     }
 
@@ -314,6 +357,7 @@ mod tests {
             source: Some("MODEL".into()),
             content: Some(text.into()),
             model: Some("gemini-helium-medium".into()),
+            tool_calls: vec![],
         }
     }
 
@@ -412,6 +456,48 @@ mod tests {
         for cursor in [0, 2, 3, 4, 5] {
             assert!(exchange(&bytes[..], "a", Some(cursor)).is_err());
         }
+    }
+
+    #[test]
+    fn axo_mcp_results_require_matching_calls_and_a_new_final_answer() {
+        let call = Step {
+            content: None,
+            tool_calls: vec![ToolCall {
+                name: "call_mcp_tool".into(),
+                args: serde_json::json!({
+                    "ServerName": "axo", "ToolName": "projects_get",
+                    "Arguments": {"projectId":"test-project"}
+                }),
+            }],
+            ..planner(2, "")
+        };
+        let result = Step {
+            kind: "GENERIC".into(),
+            model: None,
+            ..planner(3, "private tool output")
+        };
+        let answer = planner(4, "confirmed");
+        let check = |suffix: &[Step]| {
+            let mut bytes = records(&[user(0, "lookup"), planner(1, "checking")]);
+            bytes.extend(records(suffix));
+            exchange(&bytes[..], "lookup", None)
+        };
+        assert_eq!(
+            check(&[call.clone(), result.clone(), answer.clone()]).unwrap(),
+            (4, "confirmed".into())
+        );
+        assert!(check(&[call.clone(), result.clone()]).is_err());
+        assert!(check(&[call.clone(), answer.clone()]).is_err());
+        assert!(check(&[result.clone(), answer.clone()]).is_err());
+        let mut wrong = call.clone();
+        wrong.tool_calls[0].args["ServerName"] = "other".into();
+        assert!(check(&[wrong, result.clone(), answer.clone()]).is_err());
+        let mut wrong = result.clone();
+        wrong.source = Some("USER_EXPLICIT".into());
+        assert!(check(&[call.clone(), wrong, answer.clone()]).is_err());
+        let mut wrong = answer;
+        wrong.model = Some("other".into());
+        assert!(check(&[call, result, wrong]).is_err());
     }
 
     #[test]

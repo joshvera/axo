@@ -1,7 +1,7 @@
 //! Translate native AGY events into Axo's normal command and transcript contracts.
 //! Status is readiness only. A paste is never an acknowledgement, and idle is never a reply.
 use crate::antigravity::terminal::{
-    CLI_MODEL, EFFORT, MODEL,
+    Selection,
     approval::Approvals,
     hooks::{self, Hooks},
     transcript,
@@ -44,9 +44,13 @@ impl Active {
 // Leave time for the daemon to receive the result before its five second command timeout.
 const RECEIPT_LIMIT: Duration = Duration::from_secs(4);
 const IDLE_GRACE: Duration = Duration::from_secs(2);
+// A restored CLI can advertise its default for several seconds before
+// applying the saved selection. Never paste while that state is provisional.
+const INITIAL_MODEL_GRACE: Duration = Duration::from_secs(15);
 
 pub struct Link {
     pub id: String,
+    selection: Selection,
     log: Log,
     hooks: Hooks,
     terminal: Arc<OwnedFd>,
@@ -64,6 +68,7 @@ pub struct Link {
 impl Link {
     pub(super) fn new(
         id: String,
+        selection: Selection,
         log: Log,
         hooks: Hooks,
         terminal: OwnedFd,
@@ -71,6 +76,7 @@ impl Link {
     ) -> Self {
         Self {
             id,
+            selection,
             log,
             hooks,
             terminal: Arc::new(terminal),
@@ -91,6 +97,9 @@ impl Link {
         mut requests: LinkRequests,
         mut report: impl FnMut(AgentEvent) -> bool + Send,
     ) -> io::Result<()> {
+        // A workspace trust prompt may precede the first status. Never wait
+        // forever for an absent CLI or an unrecognized status line.
+        let bind_by = Instant::now() + Duration::from_secs(60);
         let stream_id = axo_protocol::new_uuid_v4()?;
         let mut sequence = 0;
         let id = self.id.clone();
@@ -119,6 +128,7 @@ impl Link {
         loop {
             let cancelling = self.active.as_ref().and_then(|a| a.cancelling.as_ref());
             let deadline = [
+                (!self.bound).then_some(bind_by),
                 self.sent.as_ref().map(|(_, at)| *at),
                 cancelling.map(|c| c.deadline),
                 self.reconcile_by,
@@ -130,7 +140,13 @@ impl Link {
             tokio::select! {
                 biased;
                 _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await } },
-                    if deadline.is_some() => return Err(indeterminate()),
+                    if deadline.is_some() => {
+                        if !self.bound {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut,
+                                "AGY did not confirm the selected conversation, model and effort"));
+                        }
+                        return Err(indeterminate());
+                    }
                 socket = self.hooks.accept() => {
                     let mut socket = socket?;
                     let frame = hooks::read(&mut socket).await?;
@@ -138,7 +154,7 @@ impl Link {
                         let input = self.active.as_ref()
                             .filter(|turn| turn.cancelling.is_none())
                             .and_then(Active::last_input);
-                        self.approvals.request(socket, &frame, &self.id, input).await?;
+                        self.approvals.request(socket, &frame, &self.id, &self.selection.cli_id, input).await?;
                         // A valid pending question is positive evidence of work.
                         // The human response has its own deadline.
                         if self.approvals.pending() {
@@ -212,8 +228,9 @@ impl Link {
                 if !self.ready || self.active.is_some() || self.sent.is_some() {
                     Rejected(Busy)
                 } else if (model.is_some() || thinking_level.is_some())
-                    && model.is_none_or(|(provider, id)| provider == NAME && id == MODEL)
-                    && thinking_level.is_none_or(|level| level == EFFORT)
+                    && model
+                        .is_none_or(|(provider, id)| provider == NAME && id == self.selection.model)
+                    && thinking_level.is_none_or(|level| level == self.selection.effort.as_str())
                 {
                     Accepted
                 } else {
@@ -317,8 +334,8 @@ impl Link {
     ) -> io::Result<Value> {
         let Some(kind) = frame.get("hookEventName") else {
             let selected = frame["conversation_id"] == self.id
-                && frame["model"]["id"] == "Gemini Helium (Medium)"
-                && frame["model"]["effort"] == EFFORT;
+                && frame["model"]["id"] == self.selection.label
+                && frame["model"]["effort"] == self.selection.effort.as_str();
             self.ready = selected
                 && !self.approvals.pending()
                 && frame["agent_state"] == "idle"
@@ -326,6 +343,16 @@ impl Link {
                     .get("tool_confirmation_pending")
                     .is_none_or(|p| p == false)
                 && frame.get("pending_input_count").is_none_or(|p| p == 0);
+            if !self.bound {
+                // The first sampled idle status can show a transient default.
+                // Repeated mismatches must not keep queued work alive forever.
+                if selected {
+                    self.reconcile_by = None;
+                } else if frame["agent_state"] == "idle" {
+                    self.reconcile_by
+                        .get_or_insert(Instant::now() + INITIAL_MODEL_GRACE);
+                }
+            }
             if self.ready {
                 self.after_stop = None;
                 // A missing Stop cannot be synthesized from sampled idle status.
@@ -345,13 +372,18 @@ impl Link {
             }
             if !self.bound && self.ready {
                 if self.log.selected.is_none() {
-                    self.log.selected(MODEL, EFFORT)?;
+                    self.log
+                        .selected(&self.selection.model, self.selection.effort.as_str())?;
                 }
                 self.bound = true;
                 publish(None)?;
-                let model = crate::antigravity::terminal::profile();
+                let model = self.selection.profile();
                 publish(Some(events::emit("pi.models", json!({"models":[model]}))))?;
-                publish(Some(events::pi_state(NAME, MODEL, EFFORT)))?;
+                publish(Some(events::pi_state(
+                    NAME,
+                    &self.selection.model,
+                    self.selection.effort.as_str(),
+                )))?;
             }
             return Ok(Value::Null);
         };
@@ -366,7 +398,7 @@ impl Link {
         }
         match kind.as_str() {
             Some("PreInvocation") => {
-                if frame["modelName"] != CLI_MODEL || !self.bound {
+                if frame["modelName"] != self.selection.cli_id || !self.bound {
                     return Ok(blocked());
                 }
                 let text = input(frame)?;
@@ -425,7 +457,9 @@ impl Link {
                 }
                 self.approvals.resolve(false).await;
                 let active = self.active.take().ok_or_else(indeterminate)?;
-                if active.last_input() != Some(input(frame)?) || frame["modelName"] != CLI_MODEL {
+                if active.last_input() != Some(input(frame)?)
+                    || frame["modelName"] != self.selection.cli_id
+                {
                     return Err(indeterminate());
                 }
                 let reason = match frame["terminationReason"].as_str() {
@@ -446,8 +480,16 @@ impl Link {
                     PathBuf::from(frame["transcriptPath"].as_str().ok_or_else(indeterminate)?);
                 let id = self.id.clone();
                 let after = self.log.last_step;
+                let cli_id = self.selection.cli_id.clone();
                 let (step, text) = tokio::task::spawn_blocking(move || {
-                    transcript::settle(&path, &id, &active.inputs, after, reason == "end_turn")
+                    transcript::settle(
+                        &path,
+                        &id,
+                        &cli_id,
+                        &active.inputs,
+                        after,
+                        reason == "end_turn",
+                    )
                 })
                 .await
                 .map_err(io::Error::other)??;

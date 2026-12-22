@@ -2,13 +2,20 @@
 
 ## Native terminal experiment
 
-On Unix, setting `AXO_AGY_NATIVE_TERMINAL=1` on a **disposable axod**
-selects the interactive CLI for all AGY sessions on that daemon. Leave it
-unset for the existing ACP adapter. The switch affects the daemon's model
-catalog and restored sessions. A saved selection other than Helium Medium
-blocks launch. Use the same OS user and signed-in AGY profile as the
-intended client, with a matching, enabled HTTP `axo` entry in `agy mcp list`.
-The owner handles workspace trust in the terminal.
+On Unix, ACP remains the default. To adopt a single AGY session, explicitly
+configure its model and effort in Axo, wait until idle, then place an empty
+regular file named for the local session UUID under `agy-terminal/` in the
+daemon's private server directory. The choice applies at the next launch.
+Keep the directory private and outside the project. A malformed marker
+blocks launch. To return to ACP, retire the idle terminal, remove its marker
+and verify the resumed model and effort before sending work.
+
+Use `AXO_AGY_NATIVE_TERMINAL=1` only on a **disposable axod**. It selects the
+terminal for every AGY session and advertises Helium Medium for creation.
+An existing conversation needs a persisted selection. Its exact variant
+must appear once in `agy models`. Use the same OS user and signed-in AGY
+profile as the intended client with a matching, enabled HTTP `axo` entry in
+`agy mcp list`. The owner handles workspace trust in the terminal.
 
 A new session uses ACP to allocate the conversation. Axo closes the
 connection, binds the ID in the store, then starts one `agy --no-server`
@@ -20,15 +27,18 @@ share the conversation. No shared AGY server or separate ACP writer runs
 alongside the pane.
 
 - The [status line](https://antigravity.google/docs/cli/statusline/) must
-  identify the idle conversation and Helium Medium before the first managed
-  paste. A matching `PreInvocation` writes the durable command and user
+  identify the idle conversation, model and effort before the first managed
+  paste. Startup has a one-minute limit and an idle mismatch has 15 seconds
+  to settle. A matching `PreInvocation` writes the durable command and user
   message before dispatch acknowledgement. Queued follow-ups wait for idle.
   The current Axo role is injected when the brief changes.
 - A fully idle `Stop` and matching provider transcript establish a final text
   reply. On cancellation Axo waits for the provider outcome. Missing or
   ambiguous evidence never triggers automatic replay. The reader accepts
-  a conservative subset of provider records. Unknown steps, including
-  unrecognized tool output, can leave the result indeterminate.
+  a conservative subset of provider records. Observed Axo MCP calls require
+  a completed `GENERIC` record per call and a later final planner answer.
+  Tool output alone never provides that answer. Unknown steps can leave
+  the result indeterminate.
 - A private `--add-dir` supplies [hooks](https://antigravity.google/docs/hooks/?tab=cli).
   The `axod agy-hook` subprocess forwards one bounded event to the owning pane.
   An eligible `call_mcp_tool` for Axo can open one ordinary Axo confirmation.
@@ -75,16 +85,17 @@ Neither missed receipt triggered an automatic resend.
 After those fixes, a managed Helium Medium prompt after daemon restart
 and a keyboard prompt through `axo attach` each produced one matching
 reply in Axo and AGY. Separate disposable builds also verified a text
-turn each on Helium Low and Neon High. The opt-in build remains pinned
-to Helium Medium.
+turn each on Helium Low and Neon High. Scripted tests now restore all three
+profiles in one build. The intermediate MCP record sequence comes from a
+successful `projects_get` trace. Test the complete live terminal path
+before relying on a restored coordinator.
 
 A concurrent ACP observer missed terminal turns. A fresh `session/load`
 recovered saved history, but the reported selection could differ from
 the model recorded for the turn. Keep ACP out of live terminal delivery.
 
-Before moving a coordinator, verify live steering and cancellation, a
-tool-using turn through completion, and approval and refusal from a
-phone. The local relay test covers the host API only.
+Live steering, cancellation and phone approval or refusal are separate
+checks. The local relay test covers the host API only.
 
 ## ACP adapter
 
