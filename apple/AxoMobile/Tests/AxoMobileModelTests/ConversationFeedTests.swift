@@ -54,6 +54,23 @@ final class ConversationFeedTests: XCTestCase {
     for _ in 0..<300 where feed.items.contains(where: { $0.revealed != nil }) { feed.tick(after: 0.032) }
   }
 
+  func testSupersededThinkingReleasesTheActualFeedBeforeItsRevealClockFinishes() {
+    var (feed, transcript) = opened([user(1, "Go")])
+    transcript.progress(slot: "message", snapshot: jsonValue(
+      #"{"message":{"role":"assistant","timestamp":100,"content":[{"type":"thinking","thinking":"A long analysis still being revealed"}]}}"#))
+    feed.update(transcript: transcript, pending: [])
+    let thinking = feed.items.last
+    XCTAssertNotNil(thinking?.revealed)
+    transcript.append([piRecord(2, message:
+      #"{"role":"assistant","timestamp":100,"content":[{"type":"thinking","thinking":"A long analysis still being revealed"},{"type":"toolCall","id":"t1","name":"bash","arguments":{}},{"type":"text","text":"The result"}]}"#)])
+    feed.update(transcript: transcript, pending: [])
+    XCTAssertEqual(feed.items.count, 4, "Thinking must not hide the tool or answer")
+    XCTAssertTrue(feed.items[1] === thinking, "The streamed thinking row retains its identity")
+    XCTAssertNil(thinking?.revealed, "Superseded thinking immediately shows all its words")
+    guard case .message(let shown) = feed.items.last?.row else { return XCTFail("The answer is visible") }
+    XCTAssertEqual(shown.message.text, "The result")
+  }
+
   func testAStreamedReplyChangesItsOwnRowAndNotTheList() {
     var (feed, transcript) = opened([user(1, "hi"), reply(2, "Hello")])
     transcript.settle(working: true)
@@ -81,6 +98,7 @@ final class ConversationFeedTests: XCTestCase {
     transcript.settle(working: false)
     XCTAssertFalse(listChanges(feed) { feed.update(transcript: transcript, pending: []) }, "the reply does not blink out")
     XCTAssertTrue(feed.items.last === row)
+    XCTAssertTrue(feed.item("reply:\(stamp)#0") === row, "a cleared live reply stays addressable")
     transcript.append([reply(2, "Done", stamp: stamp)])
     XCTAssertFalse(listChanges(feed) { feed.update(transcript: transcript, pending: []) }, "its record takes its row")
     XCTAssertTrue(feed.items.last === row)
@@ -215,10 +233,43 @@ final class ConversationFeedTests: XCTestCase {
   func testACutStartsTheRowsAgain() {
     var (feed, transcript) = opened([user(1, "one"), reply(2, "two"), user(3, "three")])
     let first = feed.items.first
+    let removed = feed.items.dropFirst().map(\.id)
     transcript.cut(keep: 1)
     feed.update(transcript: transcript, pending: [])
     XCTAssertEqual(feed.items.map(\.id), ["e1"])
     XCTAssertFalse(feed.items.first === first)
+    XCTAssertTrue(feed.item("e1") === feed.items.first)
+    for id in removed { XCTAssertNil(feed.item(id), "cut rows leave the lookup too") }
+  }
+
+  func testRemovedPromptsLeaveLookupWhileSurvivorsKeepTheirIdentityAndOrder() {
+    let (feed, transcript) = opened([user(1, "hi"), reply(2, "hello")])
+    let recorded = feed.items
+    let first = HostWorkbenchModel.PendingPrompt(id: UUID(), text: "remove first", state: .uncertain)
+    let kept = HostWorkbenchModel.PendingPrompt(id: UUID(), text: "keep", state: .uncertain)
+    let last = HostWorkbenchModel.PendingPrompt(id: UUID(), text: "remove last", state: .uncertain)
+    let added = HostWorkbenchModel.PendingPrompt(id: UUID(), text: "new", state: .uncertain)
+    feed.update(transcript: transcript, pending: [first, kept, last])
+    let removed = feed.item(first.key)
+    let survivor = feed.item(kept.key)
+    XCTAssertNotNil(removed)
+    XCTAssertNotNil(survivor)
+
+    feed.update(transcript: transcript, pending: [kept, added])
+    XCTAssertEqual(feed.items.map(\.id), recorded.map(\.id) + [kept.key, added.key])
+    XCTAssertEqual(Array(ids(feed).prefix(recorded.count)), recorded.map(ObjectIdentifier.init))
+    XCTAssertTrue(feed.item(kept.key) === survivor)
+    XCTAssertNil(feed.item(first.key))
+    XCTAssertNil(feed.item(last.key))
+    XCTAssertTrue(feed.items.allSatisfy { feed.item($0.id) === $0 })
+
+    // Reusing a withdrawn prompt's ID must not resurrect its removed Item.
+    feed.update(transcript: transcript, pending: [kept, added, first])
+    XCTAssertEqual(feed.items.map(\.id), recorded.map(\.id) + [kept.key, added.key, first.key])
+    XCTAssertNotNil(feed.item(first.key))
+    XCTAssertFalse(feed.item(first.key) === removed)
+    XCTAssertTrue(feed.item(kept.key) === survivor)
+    XCTAssertTrue(feed.items.allSatisfy { feed.item($0.id) === $0 })
   }
 
   func testAMessageTakenBackGoes() {

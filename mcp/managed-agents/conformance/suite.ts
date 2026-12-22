@@ -9,11 +9,14 @@ import {
   CORE_TOOL_NAMES,
   isTerminalSubmissionState,
   SUPERVISION_TOOL_NAMES,
+  SESSION_TOOL_NAMES,
+  TOOLS,
   type Delivery,
   type HarnessCapability,
+  type HistoryItem,
   type Submission,
 } from "../schema/draft/schema.ts";
-import type { DiscoveredServer, McpClient } from "./client.ts";
+import { RpcCallError, type DiscoveredServer, type McpClient } from "./client.ts";
 
 export interface ScenarioResult {
   name: string;
@@ -123,14 +126,95 @@ export async function runConformance(
     );
     const listed = await client.listTools();
     const byName = new Map(listed.map((t) => [t.name, t]));
-    const required = discovered.settings.supervision
-      ? [...CORE_TOOL_NAMES, ...SUPERVISION_TOOL_NAMES]
-      : [...CORE_TOOL_NAMES];
+    const required = [
+      ...CORE_TOOL_NAMES,
+      ...(discovered.settings.supervision === true ? SUPERVISION_TOOL_NAMES : []),
+      ...(discovered.settings.sessions === true ? SESSION_TOOL_NAMES : []),
+    ];
+    for (const [enabled, names] of [
+      [discovered.settings.supervision, SUPERVISION_TOOL_NAMES],
+      [discovered.settings.sessions, SESSION_TOOL_NAMES],
+    ] as const) {
+      if (enabled !== true) {
+        for (const name of names) assert.ok(!byName.has(name), `${name} requires an explicit capability`);
+      }
+    }
     for (const toolName of required) {
       const tool = byName.get(toolName);
       assert.ok(tool, `tools/list missing reserved tool ${toolName}`);
       assert.ok(tool.inputSchema, `tool ${toolName} missing inputSchema`);
     }
+  });
+
+  await scenario("agents-sessions-links-and-validation", async () => {
+    if (discovered.settings.sessions !== true) return;
+    const input = { idempotencyKey: key("sessions"), harness: discovered.settings.harnesses[0]!.id };
+    const { agent } = await client.callToolOk("agents_create", input);
+    const replay = await client.callToolOk("agents_create", input);
+    assert.equal(replay.agent.sessionId, agent.sessionId);
+    const links = new Map<string, string>();
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    let currentSessionId: string | undefined;
+    do {
+      const page = await client.callToolOk("agents_sessions", { agentId: agent.id, limit: 1, ...(cursor ? { cursor } : {}) });
+      assert.equal(page.agentId, agent.id);
+      assert.ok(page.sessions.length <= 1, "session page exceeds limit");
+      if (cursors.size === 0) currentSessionId = page.currentSessionId;
+      else assert.equal(page.currentSessionId, currentSessionId);
+      for (const link of page.sessions) {
+        assert.ok(!links.has(link.id), "duplicate session across pages");
+        links.set(link.id, link.role);
+        if (link.role === "current") assert.equal(link.id, currentSessionId);
+      }
+      cursor = page.nextCursor;
+      if (cursor) {
+        assert.ok(!cursors.has(cursor), "session cursor loop");
+        cursors.add(cursor);
+        assert.ok(cursors.size < 1000, "sessions pagination did not terminate");
+      }
+    } while (cursor);
+    if (agent.sessionId !== undefined) assert.equal(currentSessionId, agent.sessionId);
+    if (currentSessionId !== undefined) assert.equal(links.get(currentSessionId), "current");
+
+    for (const patch of [{ limit: 0 }, { limit: 101 }, { limit: 1.5 }, { limit: "1" },
+      { cursor: "" }, { cursor: null }, { sessionId: "not-a-filter" }, { projectId: "not-a-filter" }]) {
+      try {
+        const raw = await client.callToolRaw("agents_sessions", { agentId: agent.id, ...patch });
+        assert.equal(raw.isError, true, `must reject malformed agents_sessions: ${JSON.stringify(patch)}`);
+      } catch (err) {
+        if (!(err instanceof RpcCallError) || err.code !== -32602) throw err;
+      }
+    }
+    assert.equal((await client.callToolErr("agents_sessions", { agentId: "agt_missing" })).code, "unknownAgent");
+    if (hooks.otherPrincipalClient) {
+      assert.equal((await hooks.otherPrincipalClient.callToolErr("agents_sessions", { agentId: agent.id })).code, "unknownAgent");
+    }
+    const before = await client.callToolOk("agents_sessions", { agentId: agent.id, limit: 100 });
+    const updated = await client.callToolOk("agents_update", { agentId: agent.id, purpose: "Metadata only" });
+    assert.equal(updated.agent.sessionId, agent.sessionId);
+    const after = await client.callToolOk("agents_sessions", { agentId: agent.id, limit: 100 });
+    assert.equal(after.currentSessionId, before.currentSessionId);
+    assert.deepEqual(after.sessions.map(({ id, role }) => ({ id, role })), before.sessions.map(({ id, role }) => ({ id, role })));
+
+    // Attaching is optional even when inspection is supported. Never silently ignore sessionId.
+    const attachInput = { idempotencyKey: key("attach"), harness: agent.harness, sessionId: currentSessionId ?? "ses_existing" };
+    const attached = await client.callToolRaw("agents_create", attachInput);
+    if (attached.isError) {
+      const err = await client.callToolErr("agents_create", attachInput);
+      assert.equal(err.code, "unsupported");
+      const retry = await client.callToolOk("agents_create", { idempotencyKey: attachInput.idempotencyKey, harness: agent.harness });
+      assert.equal(retry.created, true, "unsupported attachment must not consume idempotencyKey");
+    } else {
+      const result = TOOLS.agents_create.output.parse(attached.structuredContent);
+      assert.equal(result.agent.sessionId, attachInput.sessionId, "sessionId must not be ignored");
+      const replay = await client.callToolOk("agents_create", attachInput);
+      assert.equal(replay.created, false);
+      assert.equal(replay.agent.id, result.agent.id);
+      assert.equal((await client.callToolErr("agents_create", { ...attachInput, sessionId: "ses_different" })).code, "idempotencyConflict");
+    }
+    await client.callToolOk("agents_delete", { agentId: agent.id, mode: "archive" });
+    assert.equal((await client.callToolOk("agents_sessions", { agentId: agent.id })).agentId, agent.id);
   });
 
   // 2. §5.3 + §7.1 agents_create idempotency & unsupported rejection
@@ -185,6 +269,93 @@ export async function runConformance(
       });
       assert.equal(err.code, "unsupported");
     }
+  });
+
+  await scenario("agents-metadata-create-update-and-clear", async () => {
+    const createInput = {
+      idempotencyKey: key("metadata"),
+      harness: discovered.settings.harnesses[0]!.id,
+      name: "metadata-worker",
+      purpose: "  Build a frontend  ",
+      statusText: "  Reading code  ",
+    };
+    const { agent } = await client.callToolOk("agents_create", createInput);
+    assert.equal(agent.purpose, "Build a frontend");
+    assert.equal(agent.statusText, "Reading code");
+    const replay = await client.callToolOk("agents_create", { ...createInput, purpose: "Build a frontend" });
+    assert.equal(replay.created, false);
+    assert.equal(replay.agent.id, agent.id);
+    for (const field of ["purpose", "statusText"] as const) {
+      const conflict = await client.callToolErr("agents_create", { ...createInput, [field]: "Different" });
+      assert.equal(conflict.code, "idempotencyConflict");
+    }
+
+    const updated = (await client.callToolOk("agents_update", {
+      agentId: agent.id, name: "renamed-worker", statusText: "  Running tests  ",
+    })).agent;
+    assert.equal(updated.name, "renamed-worker");
+    assert.equal(updated.purpose, agent.purpose);
+    assert.equal(updated.statusText, "Running tests");
+    assert.equal(updated.status, agent.status);
+    assert.equal(updated.harness, agent.harness);
+    assert.equal(updated.createdAt, agent.createdAt);
+    assert.equal(updated.lastActivityAt, agent.lastActivityAt);
+    assert.deepEqual((await client.callToolOk("agents_get", { agentId: agent.id })).agent, updated);
+    assert.deepEqual((await client.callToolOk("agents_history", { agentId: agent.id })).items, []);
+
+    async function expectMalformed(name: string, args: Record<string, unknown>) {
+      try {
+        const raw = await client.callToolRaw(name, args);
+        assert.equal(raw.isError, true, `must reject malformed ${name}: ${JSON.stringify(args)}`);
+      } catch (err) {
+        if (!(err instanceof RpcCallError) || err.code !== -32602) throw err;
+      }
+    }
+    for (const patch of [
+      {}, { purpose: "" }, { statusText: " \t\n " }, { purpose: "x".repeat(201) },
+      { statusText: false }, { name: null }, { name: "x".repeat(81) },
+      { name: "must-not-change", purpose: " " },
+      { purpose: null, status: "working" }, { purpose: null, projectId: "not-part-of-this-extension" },
+    ]) {
+      await expectMalformed("agents_update", { agentId: agent.id, ...patch });
+      assert.deepEqual((await client.callToolOk("agents_get", { agentId: agent.id })).agent, updated);
+    }
+    for (const field of ["purpose", "statusText"] as const) {
+      for (const value of [null, "", " \n\t ", "x".repeat(201), 42]) {
+        await expectMalformed("agents_create", { ...createInput, idempotencyKey: key("badmeta"), [field]: value });
+      }
+    }
+    assert.equal((await client.callToolErr("agents_update", { agentId: "agt_missing", purpose: null })).code, "unknownAgent");
+    if (hooks.otherPrincipalClient) {
+      assert.equal((await hooks.otherPrincipalClient.callToolErr("agents_update", { agentId: agent.id, purpose: "stolen" })).code, "unknownAgent");
+      assert.deepEqual((await client.callToolOk("agents_get", { agentId: agent.id })).agent, updated);
+    }
+    const cleared = (await client.callToolOk("agents_update", { agentId: agent.id, purpose: null, statusText: null })).agent;
+    assert.equal("purpose" in cleared, false);
+    assert.equal("statusText" in cleared, false);
+    assert.equal(cleared.name, updated.name);
+    assert.equal((await client.callToolOk("agents_update", { agentId: agent.id, purpose: null })).agent.purpose, undefined);
+    if (hooks.holdPromptText && hooks.releaseTurn) {
+      const { submission } = await client.callToolOk("agents_prompt", {
+        agentId: agent.id, requestId: key("metadata-hold"), text: hooks.holdPromptText,
+      });
+      const busy = (await client.callToolOk("agents_get", { agentId: agent.id })).agent;
+      assert.equal(busy.status, "working");
+      const history = await client.callToolOk("agents_history", { agentId: agent.id });
+      const busyUpdate = (await client.callToolOk("agents_update", { agentId: agent.id, statusText: "Still working" })).agent;
+      assert.equal(busyUpdate.status, "working");
+      assert.equal(busyUpdate.lastActivityAt, busy.lastActivityAt);
+      assert.deepEqual(await client.callToolOk("agents_history", { agentId: agent.id }), history);
+      assert.equal((await client.callToolOk("agents_submission", { agentId: agent.id, submissionId: submission.id })).submission.state, "running");
+      await hooks.releaseTurn(agent.id);
+      await waitForTerminal(client, agent.id, submission);
+      assert.equal((await client.callToolOk("agents_get", { agentId: agent.id })).agent.statusText, "Still working");
+    }
+    const archived = (await client.callToolOk("agents_delete", { agentId: agent.id, mode: "archive" })).agent!;
+    const archiveUpdate = (await client.callToolOk("agents_update", { agentId: agent.id, statusText: "Finished" })).agent;
+    assert.equal(archiveUpdate.status, archived.status);
+    assert.equal(archiveUpdate.status, "archived");
+    assert.equal(archiveUpdate.statusText, "Finished");
   });
 
   // 3. §5.1 + §5.2 agents_list & agents_get
@@ -592,7 +763,7 @@ export async function runConformance(
     const backwardPages: string[][] = [];
     cursor = undefined;
     for (let i = 0; i < 20; i++) {
-      const page = await client.callToolOk("agents_history", {
+      const page: { items: HistoryItem[]; nextCursor?: string } = await client.callToolOk("agents_history", {
         agentId: agent.id,
         from: "end",
         limit: 2,

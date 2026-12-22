@@ -5,6 +5,7 @@ import { AxoRpcError, type AccountEvents, type ClientRecord, type ClientSession,
 import { inlineSpans, parseMarkdown } from "../src/chat/markdown.ts";
 import { attachmentsIn, canAnswerQuestionHere, ChatTranscript, toolInput, type ToolActivity } from "../src/chat/transcript.ts";
 import { toolGroupTitle } from "../src/chat/tool-groups.ts";
+import { toolLabel, toolSummary } from "../src/chat/tool-labels.ts";
 import { hostFamily, hostIcon } from "../src/chat/host-model.ts";
 import { ConversationFeed } from "../src/chat/feed.ts";
 import { canLeaveEndOnTouch, canLeaveEndOnWheel, followsAfterScroll, isAtScrollEnd } from "../src/chat/scroll-follow.ts";
@@ -19,7 +20,7 @@ import { assistantPath, oauthStart, parseRoute, parseSettingsRoute, routePath, s
 import { parseAuthenticatedSession } from "../src/auth-session.ts";
 import { ChatCache } from "../src/chat/cache.ts";
 import { PROJECT_CONFLICT, PROJECT_SESSION_PENDING, type Project, type ProjectRequest, type ProjectSnapshot } from "@axo/protocol";
-import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, parseGrouping, sessionActivity, SessionPins, SessionSeen } from "../src/chat/sidebar.ts";
+import { adjacentChat, adjacentItem, chatSections, shownChatSections, sidebarNavKey, sidebarNavTargets, defaultGrouping, groupOf, holdingSections, ordered, parseGrouping, sessionActivity, SessionPins, SessionSeen, compareChatTitles, workingFirst } from "../src/chat/sidebar.ts";
 import { ChatWorkbench, MAX_HYDRATED_EARLIER_CHATS, initialPageSize, lastActivity, maxMessageBytes, recentChatList, shortAge, type AccountLink, type ChatBackend, type Session } from "../src/chat/workbench.ts";
 
 test("an agent page is sandboxed and cannot open a non-https URL", () => {
@@ -498,7 +499,7 @@ test("a pending request and a silent agent can both be active", () => {
   assert.deepEqual(sessionActivity({ ...online, host: host([busy], "offline") }), { status: "offline", working: false });
 });
 
-test("sidebar has one recent-first list after pins and the directory keeps activity filters", () => {
+test("sidebar keeps working rows before recent history after pins and the directory keeps activity filters", () => {
   const now = Date.parse("2026-10-27T12:00:00Z");
   const seconds = (minutesAgo: number) => Math.floor((now - minutesAgo * 60_000) / 1000);
   const mac = host([
@@ -518,7 +519,7 @@ test("sidebar has one recent-first list after pins and the directory keeps activ
   const sections = chatSections(entries, state);
   assert.deepEqual(sections.map(section => [section.group, section.entries.map(entry => entry.session.name)]), [
     ["pinned", ["Pinned old"]],
-    ["sessions", ["Zeta", "Alpha", "Quiet", "Busy", "Older", "Asking"]],
+    ["sessions", ["Busy", "Zeta", "Alpha", "Quiet", "Older", "Asking"]],
   ]);
   assert.deepEqual(entries.filter(entry => groupOf(entry, state) === "active").map(entry => entry.session.name),
     ["Zeta", "Alpha", "Busy", "Asking"]);
@@ -530,6 +531,51 @@ test("sidebar has one recent-first list after pins and the directory keeps activ
   assert.equal(unseen.isUnseen(older), true);
   assert.equal(groupOf(older, { ...state, seen: unseen }), "earlier");
   assert.equal(groupOf(older, { ...state, seen: unseen.marked(older, now) }), "earlier");
+});
+
+test("working title order ignores case, leading whitespace, accents and activity; equal titles use host/session identity", () => {
+  const entries = recentChatList([host([
+    session(1, "Axo", { name: "Zebra", status: "working", lastMessageAt: 500 }),
+    session(2, "Axo", { name: "  build 10", status: "working", lastMessageAt: 400 }),
+    session(3, "Axo", { name: "Build 2", status: "working", lastMessageAt: 300 }),
+    session(4, "Axo", { name: "álpha", status: "working", lastMessageAt: 200 }),
+    session(5, "Axo", { name: "ALPHA", status: "working", lastMessageAt: 100 }),
+    session(6, "Axo", { name: null, status: "working", lastMessageAt: 50 }),
+  ])]);
+  const sameTitleOtherHost = { ...entries[4]!, host: { ...entries[4]!.host, hostId: sid(99) } };
+  const input = [...entries, sameTitleOtherHost];
+  const keys = (rows: typeof input) => rows.map(entry => `${entry.host.hostId}/${entry.session.sessionId}`);
+  const expected = [sameTitleOtherHost, entries[3]!, entries[4]!, entries[2]!, entries[1]!, entries[5]!, entries[0]!];
+  assert.deepEqual(keys([...input].sort(compareChatTitles)), keys(expected));
+  const updated = [...input].reverse().map((entry, index) => ({
+    ...entry, session: { ...entry.session, updatedAt: index + 1000, lastMessageAt: index + 1000, createdAt: index + 1000 },
+  }));
+  assert.deepEqual(keys(workingFirst(updated)), keys(expected));
+  assert.deepEqual(keys(ordered(updated, "name", new SessionPins())), keys(expected));
+  assert.deepEqual(keys(input), keys([...entries, sameTitleOtherHost]), "sorting never mutates the source");
+});
+
+test("working-first defaults include starting, local runs and working questions, preserve pins and recent idle history", () => {
+  const entries = recentChatList([host([
+    session(1, "Axo", { name: "Idle newest", lastMessageAt: 900 }),
+    session(2, "Axo", { name: "Zulu", status: "working", lastMessageAt: 800 }),
+    session(3, "Axo", { name: "beta", status: "starting", lastMessageAt: 700 }),
+    session(4, "Axo", { name: "Alpha local", lastMessageAt: 600 }),
+    session(5, "Axo", { name: "Idle older", lastMessageAt: 500 }),
+    session(6, "Axo", { name: "Pinned", status: "working", lastMessageAt: 400 }),
+  ])]);
+  const state = { pins: new SessionPins([sid(6)]), settings: defaultGrouping, asking: new Set([sid(2)]), working: new Set([sid(4)]) };
+  const names = (rows: readonly typeof entries[number][]) => rows.map(entry => entry.session.name);
+  const sections = chatSections(entries, state);
+  assert.deepEqual(sections.map(section => [section.group, names(section.entries)]), [
+    ["pinned", ["Pinned"]], ["sessions", ["Alpha local", "beta", "Zulu", "Idle newest", "Idle older"]],
+  ]);
+  const updated = recentChatList([host(entries.map((entry, index) => ({ ...entry.session, lastMessageAt: 1000 + index })))]);
+  const rows = chatSections(updated, state).find(section => section.group === "sessions")!.entries;
+  assert.deepEqual(names(rows), ["Alpha local", "beta", "Zulu", "Idle older", "Idle newest"]);
+  const offline = { ...entries[1]!, host: { ...entries[1]!.host, status: "offline" as const } };
+  const unavailable = { ...entries[1]!, session: { ...entries[1]!.session, status: "unavailable" as const } };
+  assert.deepEqual(workingFirst([offline, unavailable, entries[2]!]), [entries[2]!, offline, unavailable]);
 });
 
 test("the session sort preference applies across active and older sessions", () => {
@@ -662,6 +708,7 @@ test("chat URLs name the open chat on its Mac, and unknown URLs start a new chat
 
 test("settings pages have their own URLs: Apps, each app, MCP servers and activity", () => {
   const pages: Array<[string, SettingsRoute]> = [
+    ["/app/settings/providers", { kind: "providers" }],
     ["/app/settings/apps", { kind: "apps" }],
     ["/app/settings/apps/gmail", { kind: "app", app: "gmail" }],
     ["/app/settings/apps/mcp", { kind: "servers" }],
@@ -896,6 +943,37 @@ async function workbenchWith(account = new FakeAccount(), retryDelay = 60_000, u
   await tick();
   return { workbench, account, connects: () => connects };
 }
+
+test("session purpose and status text survive listing, live replacement and the display cache", async t => {
+  const account = new FakeAccount();
+  const initial = clientSession(1);
+  account.hello.sessions = [{ ...initial, metadata: { ...initial.metadata, purpose: "Ship the web UI", statusText: "Reviewing layouts" } }];
+  const cache = new ChatCache("purpose-status", cacheStorage());
+  const { workbench } = await workbenchWith(account, undefined, undefined, cache);
+  t.after(() => workbench.dispose());
+  workbench.selectChat(hostId, sid(1));
+  await tick();
+
+  const check = (purpose: string | undefined, statusText: string | undefined) => {
+    for (const session of [workbench.selectedSession, workbench.recentChats[0]?.session, workbench.hosts[0]?.sessions[0]]) {
+      assert.equal(session?.purpose, purpose);
+      assert.equal(session?.statusText, statusText);
+      assert.equal(session?.name, initial.metadata.name, "human context never replaces the name");
+      assert.equal(session?.status, initial.status, "human context never replaces activity");
+    }
+    workbench.flushCache();
+    const metadata = cache.read()?.listing.sessions[0]?.metadata;
+    assert.equal(metadata?.purpose, purpose);
+    assert.equal(metadata?.statusText, statusText);
+  };
+  check("Ship the web UI", "Reviewing layouts");
+  account.events.sessions?.(hostId, [{ ...initial, metadata: { ...initial.metadata, purpose: "Ship the web UI", statusText: "Running tests" } }]);
+  check("Ship the web UI", "Running tests");
+  account.events.sessions?.(hostId, [{ ...initial, metadata: { ...initial.metadata, purpose: "Verify delivery" } }]);
+  check("Verify delivery", undefined);
+  account.events.sessions?.(hostId, [initial]);
+  check(undefined, undefined);
+});
 
 const forkPlanMethod = "axo.remote.session.fork.plan";
 const planFor = (decision: object) => ({ sourceAgent: "pi", historyFormat: "pi/3", decision });
@@ -2993,13 +3071,52 @@ test("a tool shows what it was given: a command, a script, an edit's change, a f
   assert.equal(transcript.messages[0]!.tool!.subtitle, "a.ts · lines 5–14");
 });
 
+test("tool labels hide wire names while preserving useful acronyms and MCP server context", () => {
+  const labels = {
+    hosts_list: "List hosts", projects_list: "List projects", projects_get: "Get project",
+    agents_list: "List agents", agents_get: "Check agent", agents_create: "Start agent",
+    agents_prompt: "Message agent", agents_history: "Read agent history", agents_update: "Update agent",
+    agents_supervise: "Supervise agent", agents_sessions: "List agent sessions",
+    sessions_read: "Read session", sessions_search: "Search sessions", elicitation_create: "Ask user",
+    apps_tools_search: "Search app tools", apps_tools_call: "Run app tool",
+    mcp__github__list_prs: "GitHub · List PRs", mcp__axo__hosts_list: "List hosts",
+    custom_snake_case: "Custom snake case", "functions.agents_get": "Check agent",
+    mcp__my_server__get_api_url: "My server · Get API URL",
+    constructor: "Constructor", toString: "To string",
+  };
+  for (const [name, label] of Object.entries(labels)) assert.equal(toolLabel(name), label, name);
+  assert.equal(toolSummary("hosts_list", "completed"), "Listed hosts");
+  assert.equal(toolSummary("hosts_list", "running"), "Listing hosts…");
+  assert.equal(toolSummary("projects_get", "completed"), "Checked project");
+  assert.equal(toolSummary("agents_prompt", "completed"), "Messaged agent");
+  assert.equal(toolSummary("hosts_list", "failed"), "Failed · List hosts");
+});
+
+test("fleet tool summaries share verbs, cap large groups, and never leak raw identifiers", () => {
+  const tool = (name: string, status: ToolActivity["status"] = "completed"): ToolActivity => ({
+    callId: name, name, kind: "generic", subtitle: null, command: null, status, output: "", outputTruncated: false,
+  });
+  assert.equal(toolGroupTitle(["hosts_list", "projects_list", "agents_list"].map(name => tool(name))),
+    "Listed hosts, projects, and agents");
+  assert.equal(toolGroupTitle([tool("hosts_list", "running")]), "Listing hosts");
+  assert.equal(toolGroupTitle([tool("agents_get", "failed")]), "Failed · Check agent");
+  assert.equal(toolGroupTitle([tool("hosts_list"), tool("hosts_list")]), "Listed hosts 2 times");
+  const many = Array.from({ length: 30 }, (_, n) => tool(`mcp__github__list_prs_${n}_${"long_name_".repeat(30)}`));
+  const title = toolGroupTitle(many);
+  assert.ok(title.length < 200, title);
+  assert.ok(title.endsWith(" · +27 more"), title);
+  assert.ok(!title.includes("_") && !title.includes("used"), title);
+  assert.equal(many[0]!.name.startsWith("mcp__github__"), true, "display copy never changes wire names");
+  assert.equal(toolGroupTitle([]), "");
+});
+
 test("tools used one after another are a block, headed by what they did", () => {
   const tool = (name: string, subtitle: string | null = null): ToolActivity => ({
     callId: name, name, kind: "generic", subtitle, command: null, status: "completed", output: "", outputTruncated: false,
   });
   assert.equal(toolGroupTitle([tool("read", "a.ts"), tool("read", "b.ts"), tool("bash")]), "Read 2 files, ran a command");
   assert.equal(toolGroupTitle([tool("edit", "a.ts"), tool("edit", "a.ts"), tool("codemode"), tool("codemode")]), "Edited a file, ran 2 scripts");
-  assert.equal(toolGroupTitle([tool("mcp"), tool("mcp"), tool("mcp")]), "Used mcp 3 times");
+  assert.equal(toolGroupTitle([tool("mcp"), tool("mcp"), tool("mcp")]), "Ran MCP 3 times");
 
   const transcript = transcriptOf([
     said(1, "user", "go"),
@@ -3656,8 +3773,14 @@ test("stale openChat response from an older epoch completing after receiveReset 
   }
 });
 
-test("Ask Axo reserves before creating, recovers a delayed bind and keeps ordinary drafts separate", async () => {
+function cloudAssistantAccount() {
   const account = new FakeAccount();
+  account.hello.hosts[0] = { ...account.hello.hosts[0]!, hostKind: "cloud", label: "Axo Cloud" };
+  return account;
+}
+
+test("Ask Axo reserves before creating, recovers a delayed bind and keeps ordinary drafts separate", async () => {
+  const account = cloudAssistantAccount();
   const calls: string[] = [];
   let indexed = false;
   const ref = { hostId, sessionId: sid(7) };
@@ -3694,7 +3817,7 @@ test("Ask Axo reserves before creating, recovers a delayed bind and keeps ordina
 });
 
 test("an assistant claim that resolves to an existing chat never auto-sends the losing draft", async () => {
-  const account = Object.assign(new FakeAccount(), {
+  const account = Object.assign(cloudAssistantAccount(), {
     assistant: async ({ op }: { op: string }) => ({
       session: op === "claim" ? { hostId, sessionId: sid(1) } : null, claimed: false,
     }),
@@ -3716,7 +3839,7 @@ test("an assistant claim that resolves to an existing chat never auto-sends the 
 test("an assistant lookup that finishes after navigation never hijacks another chat", async () => {
   let release!: () => void;
   const paused = new Promise<void>(resolve => { release = resolve; });
-  const account = Object.assign(new FakeAccount(), {
+  const account = Object.assign(cloudAssistantAccount(), {
     assistant: async () => {
       await paused;
       return { session: { hostId, sessionId: sid(1) }, claimed: false };
@@ -3736,6 +3859,117 @@ test("an assistant lookup that finishes after navigation never hijacks another c
   } finally {
     workbench.dispose();
   }
+});
+
+test("Ask Axo starts in Cloud with no physical hosts and never follows an editable Cloud label", async () => {
+  const cloudId = sid(99);
+  for (const physical of [false, true]) {
+    const account = cloudAssistantAccount();
+    const cloud = { ...account.hello.hosts[0]!, hostId: cloudId };
+    account.hello.hosts = physical
+      ? [{ ...cloud, hostId, hostKind: "macos", label: "Axo Cloud" }, cloud]
+      : [cloud];
+    account.hello.sessions = [];
+    const ref = { hostId: cloudId, sessionId: sid(7) };
+    Object.assign(account, { assistant: async ({ op }: { op: string }) => ({ session: op === "bind" ? ref : null, claimed: op === "claim" }) });
+    const { workbench } = await workbenchWith(account);
+    try {
+      const ordinaryHost = workbench.openHostId;
+      workbench.setDraft("My ordinary draft");
+      workbench.openAssistant();
+      await tick();
+      workbench.chooseAgent("codex");
+      workbench.chooseHost(hostId);
+      assert.equal(workbench.openHost?.hostId, cloudId);
+      assert.equal(workbench.newChatAgent, "pi");
+      workbench.setDraft("Check on my projects");
+      assert.equal(workbench.canSendToSelection, true);
+      assert.equal((await workbench.send()).kind, "sent");
+      assert.deepEqual(account.commands.map(call => call.method), ["axo.remote.session.create", "axo.remote.session.prompt"]);
+      assert.ok(account.commands.every(call => (call.params.target as { hostId: string }).hostId === cloudId));
+      assert.equal(workbench.isAssistant, true);
+      workbench.newChat();
+      assert.equal(workbench.openHostId, ordinaryHost);
+      assert.equal(workbench.draft(), "My ordinary draft");
+    } finally { workbench.dispose(); }
+  }
+});
+
+test("Ask Axo fails closed without a Cloud host instead of creating on an online Mac", async () => {
+  const account = Object.assign(new FakeAccount(), { assistant: async () => ({ session: null }) });
+  const { workbench } = await workbenchWith(account);
+  try {
+    workbench.openAssistant();
+    await tick();
+    assert.equal(workbench.openHost, null);
+    assert.equal(workbench.assistantReady, false);
+    assert.match(workbench.assistantError!, /Axo Cloud is unavailable/);
+    workbench.setDraft("Keep my question");
+    assert.equal((await workbench.send()).kind, "failed");
+    assert.equal(workbench.draft(), "Keep my question");
+    assert.deepEqual(account.commands, []);
+  } finally { workbench.dispose(); }
+});
+
+test("server-side assistant migration leaves the old physical chat and history available", async () => {
+  const cloudId = sid(99);
+  const account = new FakeAccount();
+  account.records.set(sid(1), [said(1, "user", "Earlier on my Mac")]);
+  account.hello.hosts.push({ ...account.hello.hosts[0]!, hostId: cloudId, hostKind: "cloud", label: "Axo Cloud" });
+  let ref: { hostId: string; sessionId: string } | null = { hostId, sessionId: sid(1) };
+  Object.assign(account, { assistant: async () => ({ session: ref }) });
+  const { workbench } = await workbenchWith(account);
+  try {
+    workbench.openAssistant();
+    await tick();
+    assert.equal(workbench.selectedSession?.sessionId, sid(1));
+    ref = null; // The account migrates its binding, not the old session or records.
+    account.events.assistantChanged?.();
+    await tick();
+    assert.equal(workbench.isAssistant, true);
+    assert.equal(workbench.openHost?.hostId, cloudId);
+    assert.deepEqual(workbench.selection, { kind: "new", assistant: true });
+    assert.equal(workbench.recentChats.some(entry => entry.session.sessionId === sid(1)), true);
+    workbench.selectChat(hostId, sid(1));
+    await tick();
+    assert.equal(workbench.chat(sid(1)).transcript?.messages[0]?.text, "Earlier on my Mac");
+    assert.equal(workbench.isAssistant, false);
+    assert.deepEqual(account.commands, []);
+  } finally { workbench.dispose(); }
+});
+
+test("Cloud catalogs and model switching use the existing remote protocol and provider failures keep the draft", async () => {
+  const account = Object.assign(cloudAssistantAccount(), { assistant: async ({ op }: { op: string }) => ({ session: null, claimed: op === "claim" }) });
+  const { workbench } = await workbenchWith(account);
+  const models: PiModel[] = [{ provider: "openai", id: "gpt-5", name: "GPT-5", thinkingLevels: ["off", "high"] }];
+  try {
+    workbench.openAssistant();
+    await tick();
+    account.answers.set("axo.remote.agents.models", { models: [] });
+    await workbench.loadDraftModels();
+    assert.equal(workbench.assistantNeedsProvider, true);
+    workbench.setDraft("My question");
+    account.failNext = new AxoRpcError("provider missing", -32010);
+    assert.equal((await workbench.send()).kind, "failed");
+    assert.equal(workbench.draft(), "My question");
+    assert.match(workbench.failure!, /Connect a cloud provider in Settings → Providers/);
+    account.answers.set("axo.remote.agents.models", { models });
+    await workbench.loadDraftModels();
+    assert.equal(workbench.assistantNeedsProvider, false);
+    assert.equal(workbench.chooseDraftModel(workbench.draftCatalogScope, models[0], "high"), true);
+    workbench.selectChat(hostId, sid(1));
+    account.answers.set("axo.remote.session.models", { models });
+    await workbench.loadModels(sid(1));
+    assert.deepEqual(workbench.chat(sid(1)).models, { kind: "loaded", items: models });
+    assert.equal(await workbench.setModel(sid(1), { model: { provider: "openai", id: "gpt-5" } }), true);
+    assert.deepEqual(account.commands.at(-1), { method: "axo.remote.session.model.set", params: {
+      target: { hostId, hostGeneration }, sessionId: sid(1), model: { provider: "openai", id: "gpt-5" },
+    } });
+    account.failNext = new AxoRpcError("provider disconnected", -32010);
+    assert.equal(await workbench.setModel(sid(1), { model: { provider: "openai", id: "gpt-5" } }), false);
+    assert.match(workbench.failure!, /Connect a cloud provider in Settings → Providers/);
+    assert.doesNotMatch(workbench.failure!, /your Mac/);
+  } finally { workbench.dispose(); }
 });
 
 test("a minute of voice audio round trips in the Mac bridge format, malformed recordings fail closed", async () => {
@@ -3863,6 +4097,117 @@ test("project roles keep the draft on its chosen machine and never leak into ano
   workbench.newChat(hostId);
   assert.equal(workbench.newChatAgent, "pi");
   assert.equal(workbench.draftModelChoice, undefined);
+});
+
+test("draft project selection preserves identity, text and existing workspace drafts", async t => {
+  const account = new FakeAccount(), project = projectFixture();
+  account.projects = async () => ({ revision: 1, projects: [project, { ...project, id: sid(52), archived: true }] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat(null, project.id);
+  assert.equal(workbench.newProjectId, project.id, "workspace preselects its project");
+  workbench.setDraft("Workspace draft");
+  workbench.newChat();
+  assert.equal(workbench.newProjectId, null, "global New chat is unfiled");
+  workbench.setDraft("Global draft");
+  const key = workbench.selectedDraftKey;
+  workbench.chooseDraftProject(project.id);
+  assert.equal(workbench.newProjectId, project.id);
+  assert.equal(workbench.draft(), "Global draft");
+  assert.equal(workbench.selectedDraftKey, key, "uploads and dictation retain their destination");
+  workbench.chooseDraftProject(sid(52));
+  assert.equal(workbench.newProjectId, project.id, "archived projects cannot be selected");
+  workbench.chooseDraftProject(null);
+  assert.equal(workbench.newProjectId, null);
+  assert.equal(workbench.draft(), "Global draft");
+  workbench.newChat(null, project.id);
+  assert.equal(workbench.draft(), "Workspace draft", "another scoped draft is never overwritten");
+  workbench.chooseDraftProject(null);
+  assert.equal(workbench.draft(), "Workspace draft");
+});
+
+test("global drafts prefer the last online host and reject an offline destination", async t => {
+  const account = new FakeAccount();
+  account.hello.hosts.push({ ...account.hello.hosts[0], ...forkTarget, label: "Laptop", online: false });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  workbench.setDraft("Keep this");
+  workbench.chooseHost(forkTarget.hostId);
+  assert.equal(workbench.openHostId, hostId);
+  assert.equal(workbench.draft(), "Keep this");
+  workbench.newChat(forkTarget.hostId);
+  workbench.newChat();
+  assert.equal(workbench.openHostId, hostId, "a global draft falls back to an online host");
+  assert.equal(workbench.newProjectId, null);
+});
+
+test("New Project callback selects the created project only in its original draft", async t => {
+  const account = new FakeAccount(), project = projectFixture();
+  account.projects = async () => ({ revision: 1, projects: [project] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  workbench.setDraft("Keep these words");
+  const created = workbench.onDraftProjectCreated();
+  created(project.id);
+  assert.equal(workbench.newProjectId, project.id);
+  assert.equal(workbench.draft(), "Keep these words");
+  const abandoned = workbench.onDraftProjectCreated();
+  workbench.newChat();
+  abandoned(project.id);
+  assert.equal(workbench.newProjectId, null);
+  workbench.openAssistant();
+  workbench.chooseDraftProject(project.id);
+  assert.equal(workbench.newProjectId, null, "Ask Axo never gets project filing");
+});
+
+test("project defaults follow selection unless this draft has a manual model", async t => {
+  const account = new FakeAccount(), project = projectFixture();
+  project.sessionModel = { agent: "opencode", model: { provider: "local", id: "project" } };
+  account.projects = async () => ({ revision: 1, projects: [project] });
+  const manual = { provider: "openai", id: "manual", name: "My model", thinkingLevels: [] };
+  account.answers.set("axo.remote.agents.models", { models: [manual] });
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  workbench.chooseDraftProject(project.id);
+  assert.equal(workbench.newChatAgent, "opencode");
+  assert.equal(workbench.draftModelChoice?.model.id, "project");
+  workbench.chooseDraftProject(null);
+  await workbench.loadDraftModels();
+  assert.equal(workbench.chooseDraftModel(workbench.draftCatalogScope, manual), true);
+  workbench.chooseDraftProject(project.id);
+  assert.equal(workbench.newChatAgent, "pi");
+  assert.equal(workbench.draftModelChoice?.model.id, "manual");
+  workbench.chooseDraftProject(null);
+  assert.equal(workbench.draftModelChoice?.model.id, "manual");
+});
+
+test("draft host and project choice files on the selected host before prompting", async t => {
+  const account = new FakeAccount(), project = projectFixture();
+  account.hello.hosts.push({ ...account.hello.hosts[0], ...forkTarget, label: "Laptop" });
+  const ref = { hostId: forkTarget.hostId, sessionId: sid(7) };
+  let filed = false;
+  account.projects = async request => {
+    if (request.op === "list") return { revision: 1, projects: [project] };
+    assert.deepEqual(request, { op: "move", id: project.id, revision: 1, sessions: [ref] });
+    assert.equal(account.commands.some(call => call.method.endsWith("session.prompt")), false);
+    filed = true;
+    return { revision: 2, projects: [{ ...project, sessions: [...project.sessions, ref] }] };
+  };
+  const { workbench } = await workbenchWith(account);
+  t.after(() => workbench.dispose());
+  workbench.newChat();
+  workbench.setDraft("Start on the laptop");
+  workbench.chooseDraftProject(project.id);
+  workbench.chooseHost(forkTarget.hostId);
+  assert.equal(workbench.draft(), "Start on the laptop");
+  assert.equal(workbench.newProjectId, project.id);
+  assert.equal((await workbench.send()).kind, "sent");
+  assert.ok(filed);
+  assert.equal(workbench.projectOf(ref)?.id, project.id);
+  assert.equal(account.commands.find(call => call.method.endsWith("session.create"))?.params.target.hostId, forkTarget.hostId);
 });
 
 // MARK: - Premature idle/ready regressions

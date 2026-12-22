@@ -8,6 +8,28 @@ What changed in each published version of Axo. Every publish raises the minor ve
 - Codex sessions support steering, durable follow-ups, interrupt-and-send, file/image attachments, and per-session model and reasoning selection, locally and through the relay.
 - The native client adds nested terminal splits, saved layouts, a command palette and verified per-user package installation/update. Running sessions are never restarted by the installer.
 
+## 0.131 (phone build 105; Mac app 399 and axod 143 unchanged)
+
+- Ask Axo on iPhone and iPad uses the account's always-online Axo Cloud host, even with no physical hosts online. Follow the same assistant across clients without removing older Mac conversations from history.
+- Connect OpenAI/ChatGPT, Anthropic/Claude, Grok/xAI or Gemini in native Settings → Providers, using device sign-in, browser-code sign-in or an API key as supported. Inspect redacted connection status, test/disconnect providers, and choose a default cloud model and thinking level.
+- Discover cloud models dynamically; missing provider setup has an inline Settings shortcut and refreshes automatically on return.
+- Show agent purpose and current progress in session rows, project lists and conversation headers. Keep active turns working through delayed Ready updates and stop superseded thinking animations from disturbing scroll-follow.
+- Scope this release to the mobile app and its bundled companion dependencies. Mac, daemon/CLI, Linux and Windows artifacts are not republished or restarted. These native changes need no Web/Worker deployment; device installation remains gated by identity, provisioning, locks and companion approvals.
+
+## 0.130 (Mac app build 399, axod 143, phone build 104 unchanged)
+
+- Keep interactive RPC replies responsive while syncing large session catalogs: isolate replies from bounded bulk sync traffic, allow only one outstanding handshake, and discard unsent or partial messages when their request times out or is cancelled.
+- Give catalog handshakes 60 seconds, retry with capped exponential backoff and jitter, and limit informational transcript heads to avoid oversized manifests. Ordinary RPC timeouts stay short.
+- Include the previously prepared lazy companion-terminal PTY fix: allocate terminals only on first authorized use and reap unattached idle shells without foreground work, preventing restored sessions from exhausting macOS PTYs.
+- Include the MCP safety guards already live at `1a649563`: protect live project coordinators from deletion, validate project filtering, and reject unknown or invalid tool arguments.
+- Update Mac app and headless Linux runtimes. Mobile and Windows clients, web and API are unchanged and are not republished.
+
+## 0.129 (unpublished preparation; included in 0.130)
+
+- Lazily spawn companion terminal PTYs in `axo-server` on first authorized attach/input instead of eagerly allocating OS PTYs for every restored or created session, preventing macOS 511-PTY exhaustion (`kern.tty.ptmx_max`), and safely reap unattached idle shells with no foreground command or child processes back to dormant.
+- Added MCP & WebSocket safety guards in `axo-api-worker`: reject archiving/erasing live project coordinators across MCP (`agents_delete`, `sessions_delete`) and HostDO RPC paths, add validated `projectId` filtering to fleet `agents_list` (and precondition to `agents_delete`), and strictly reject unknown tool arguments and invalid status/cursor values (already live on `axo.leostera.dev` at `1a649563`).
+- Mac app (build 398), `axod`/`axo` CLI (build 142), and headless Linux (`starbase_2`) are updated; iPhone/iPad/Watch (`phone` build 104), `axo.leostera.dev` web/API/relay (already live at `1a649563`), and Windows (`starbase_3`) are unchanged and not republished.
+
 ## 0.128 (Mac app build 397, phone build 104, axod 141 unchanged)
 
 - Added Erlang/OTP-style agent supervision across `axo-api-worker`, `mcp/managed-agents`, and mobile coordinator role prompts (`agents_supervise`, `agents_unsupervise`, `agents_supervisions`, and `supervisor` on `agents_create` with automatic `[Supervision: completed|blocked|failed]` follow-ups).

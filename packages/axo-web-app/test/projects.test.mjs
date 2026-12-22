@@ -14,11 +14,12 @@ async function capture(page, name) {
   });
 }
 
-async function fixture({ extraProject, sessionContext, projectUsage, extraSessions = [], models } = {}) {
+async function fixture({ extraProject, sessionContext, projectUsage, extraSessions = [], models, cloudAssistant = false } = {}) {
   const hosts = [
     { hostId, hostGeneration: sid(51), label: "Mac Studio", hostKind: "macos", online: true, lastSeenAt: now },
     { hostId: sid(52), hostGeneration: sid(53), label: "Starbase 2", hostKind: "linux", online: true, lastSeenAt: now },
   ];
+  if (cloudAssistant) hosts.push({ hostId: sid(98), hostGeneration: sid(99), label: "Axo Cloud", hostKind: "cloud", online: true, lastSeenAt: now });
   const sessions = [
     listed(sid(1), "Spock DST manager", 1),
     { ...listed(sid(2), "Spock replay", 1), hostId: sid(52), status: "working" },
@@ -319,6 +320,38 @@ const spock = {
   id: sid(74), name: "Spock", icon: "orbit", archived: false, pinned: false, instructions: "",
   sessions: [coordinator, replay, timer], coordinator,
 };
+
+test("workspace Working rows stay alphabetical after live updates; Idle keeps recency", options, async () => {
+  const names = ["Zulu", "  alpha", "Build 10", "build 2", "Idle older", "Idle newer"];
+  const extraSessions = names.map((name, index) => {
+    const row = listed(sid(100 + index), name, 1);
+    row.status = index < 3 ? "working" : index === 3 ? "starting" : "ready";
+    row.metadata.lastMessageAt = 1000 + index;
+    return row;
+  });
+  const project = { ...spock, coordinator: undefined, sessions: extraSessions.map(row => ({ hostId, sessionId: row.sessionId })) };
+  const { app, cloud, page, base } = await fixture({ extraProject: project, extraSessions });
+  try {
+    await page.goto(`${base}/${hostId}/${sid(100)}`, { waitUntil: "networkidle" });
+    const workspace = page.getByRole("complementary", { name: "Workspace" });
+    const working = workspace.locator("details").filter({ has: page.locator("summary", { hasText: "Working" }) });
+    const idle = workspace.locator("details").filter({ has: page.locator("summary", { hasText: "Idle" }) });
+    const titles = scope => scope.locator(".project-member").evaluateAll(rows => rows.map(row => row.title.trim()));
+    await working.locator(".project-member").nth(3).waitFor();
+    const expected = ["alpha", "build 2", "Build 10", "Zulu"];
+    assert.deepEqual(await titles(working), expected);
+    assert.deepEqual(await titles(idle), ["Idle newer", "Idle older"]);
+    cloud.metadata(sid(100), { lastMessageAt: Math.floor(Date.now() / 1000), statusText: "Activity tick" });
+    await working.getByText("Activity tick", { exact: true }).waitFor();
+    assert.deepEqual(await titles(working), expected);
+    cloud.metadata(sid(102), { lastMessageAt: Math.floor(Date.now() / 1000) + 1, statusText: "Another tick" });
+    await working.getByText("Another tick", { exact: true }).waitFor();
+    assert.deepEqual(await titles(working), expected);
+    assert.deepEqual(await titles(idle), ["Idle newer", "Idle older"]);
+    await workspace.getByLabel("Search workspace sessions").fill("build");
+    assert.deepEqual(await titles(working), ["build 2", "Build 10"]);
+  } finally { await app.close(); }
+});
 
 test("the project workspace follows member links, settings and scoped drafts without an extra navbar", options, async () => {
   const { app, cloud, page, base } = await fixture({ extraProject: spock });
@@ -751,7 +784,7 @@ test("project settings preserve a draft across an external rename and save instr
 });
 
 test("Ask Axo shares one conversation between the sidebar and a fresh Mac bubble", options, async () => {
-  const { app, cloud, page, base } = await fixture();
+  const { app, cloud, page, base } = await fixture({ cloudAssistant: true });
   try {
     await page.goto(base);
     const input = page.getByPlaceholder("Message Axo");
@@ -792,6 +825,7 @@ test("Ask Axo shares one conversation between the sidebar and a fresh Mac bubble
     const { sessionId } = cloud.assistant.session;
     assert.equal(cloud.prompts.length, 1);
     assert.equal(cloud.prompts[0].sessionId, sessionId);
+    assert.equal(cloud.prompts[0].target.hostId, sid(98), "Ask Axo targets Cloud even while both physical hosts are online");
     assert.equal(cloud.prompts[0].text, first);
     cloud.write(sessionId, { role: "user", content: cloud.prompts[0].text });
     cloud.write(sessionId, { role: "assistant", content: "Spock has two checks left." });

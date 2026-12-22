@@ -34,7 +34,9 @@ test("conformance suite passes against fake server over stdio", async () => {
     const failures = result.results.filter((r) => r.status === "failed");
     assert.deepEqual(failures, [], `conformance failures: ${JSON.stringify(failures, null, 2)}`);
     assert.equal(result.skipped, 0, `unexpected skips: ${JSON.stringify(result.results)}`);
-    assert.ok(result.passed >= 13);
+    assert.ok(result.passed >= 15);
+    assert.equal(result.results.find((r) => r.name === "agents-sessions-links-and-validation")?.status, "passed");
+    assert.equal(result.results.find((r) => r.name === "agents-metadata-create-update-and-clear")?.status, "passed");
   } finally {
     await client.close();
   }
@@ -100,7 +102,9 @@ test("conformance suite passes against fake server over HTTP (including ownershi
     const failures = result.results.filter((r) => r.status === "failed");
     assert.deepEqual(failures, [], `conformance failures: ${JSON.stringify(failures, null, 2)}`);
     assert.equal(result.skipped, 0, `unexpected skips: ${JSON.stringify(result.results)}`);
-    assert.ok(result.passed >= 13);
+    assert.ok(result.passed >= 15);
+    assert.equal(result.results.find((r) => r.name === "agents-sessions-links-and-validation")?.status, "passed");
+    assert.equal(result.results.find((r) => r.name === "agents-metadata-create-update-and-clear")?.status, "passed");
   } finally {
     await primary.close();
     await person.close();

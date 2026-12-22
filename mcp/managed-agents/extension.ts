@@ -47,10 +47,23 @@ export const MANAGED_AGENTS_TOOL_SPECS = {
     description: "Fetch the current state of one managed agent by id.",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   },
+  agents_sessions: {
+    input: TOOLS.agents_sessions.input,
+    output: TOOLS.agents_sessions.output,
+    description: "List the current and related conversation sessions for a managed agent.",
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    optional: true,
+  },
   agents_create: {
     input: TOOLS.agents_create.input,
     output: TOOLS.agents_create.output,
     description: "Create a durable managed agent (idempotent on idempotencyKey).",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  agents_update: {
+    input: TOOLS.agents_update.input,
+    output: TOOLS.agents_update.output,
+    description: "Update an agent's name, purpose, or human-readable status text; null clears purpose or statusText.",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   },
   agents_prompt: {
@@ -106,7 +119,10 @@ export const MANAGED_AGENTS_TOOL_SPECS = {
   },
 } as const satisfies ToolSpecMap;
 
-export type ManagedAgentsBackend = ExtensionBackend<typeof MANAGED_AGENTS_TOOL_SPECS>;
+export type ManagedAgentsBackend = ExtensionBackend<typeof MANAGED_AGENTS_TOOL_SPECS> & {
+  /** Named session-management hook; the tool-key form agents_sessions is also supported. */
+  sessions?: ExtensionBackend<typeof MANAGED_AGENTS_TOOL_SPECS>["agents_sessions"];
+};
 
 export interface ManagedAgentsExtensionOptions {
   capabilities: ExtensionSettings;
@@ -120,7 +136,21 @@ export function managedAgentsExtension(options: ManagedAgentsExtensionOptions): 
     settingsSchema: ExtensionSettingsSchema,
     tools: MANAGED_AGENTS_TOOL_SPECS,
     capabilities: options.capabilities,
-    backend: options.backend,
+    // Optional tools are enabled by explicit capability negotiation, not merely
+    // by the presence of a backend handler.
+    backend: {
+      ...options.backend,
+      agents_create: (input, ctx) => {
+        if (input.sessionId !== undefined && options.capabilities.sessions !== true) {
+          throw new ManagedAgentsError({ code: "unsupported", message: "Session attachment requires sessions support.", retry: "never" });
+        }
+        return options.backend.agents_create(input, ctx);
+      },
+      agents_sessions: options.capabilities.sessions === true ? (options.backend.agents_sessions ?? options.backend.sessions) : undefined,
+      agents_supervise: options.capabilities.supervision === true ? options.backend.agents_supervise : undefined,
+      agents_unsupervise: options.capabilities.supervision === true ? options.backend.agents_unsupervise : undefined,
+      agents_supervisions: options.capabilities.supervision === true ? options.backend.agents_supervisions : undefined,
+    },
     require: options.require,
   });
 }
@@ -142,8 +172,12 @@ export function createManagedAgentsClient(client: Client) {
       base.call("agents_list", input),
     get: (input: Parameters<typeof base.call<"agents_get">>[1]) =>
       base.call("agents_get", input),
+    sessions: (input: Parameters<typeof base.call<"agents_sessions">>[1]) =>
+      base.call("agents_sessions", input),
     create: (input: Parameters<typeof base.call<"agents_create">>[1]) =>
       base.call("agents_create", input),
+    update: (input: Parameters<typeof base.call<"agents_update">>[1]) =>
+      base.call("agents_update", input),
     prompt: (input: Parameters<typeof base.call<"agents_prompt">>[1]) =>
       base.call("agents_prompt", input),
     submission: (input: Parameters<typeof base.call<"agents_submission">>[1]) =>

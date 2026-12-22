@@ -4,11 +4,12 @@ import { ChatActionsButton, SessionMarker, useChatListStore, useChatRowMenu, use
 import { BrandIcon } from "./brand-icon.tsx";
 import { hostIcon } from "./host-model.ts";
 import { Icon } from "./icons.tsx";
+import { SessionDetails } from "./session-details.tsx";
 import { projectSearch } from "./project-search.ts";
 import { projectRef, useProjects } from "./projects.tsx";
 import { followInApp, projectPath, routePath, sessionsPath } from "./route.ts";
 import { ShowSidebar } from "./sidebar-toggle.tsx";
-import { groupOf, groupTitles, ordered, rowOrderTitles, sessionActivity, sessionStatusNames } from "./sidebar.ts";
+import { groupOf, groupTitles, ordered, rowOrderTitles, sessionActivity, sessionStatusNames, workingFirst } from "./sidebar.ts";
 import { agentLabel, chatKey, chatTitle, CODING_AGENTS, lastActivity, shortAge, type ChatMenuEntry, type ChatWorkbench } from "./workbench.ts";
 
 import "./sessions-page.css";
@@ -105,7 +106,8 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
   const groupParam = params.get("group") ?? "";
   const group = Object.hasOwn(groups, groupParam) ? groupParam : "all";
   const sortParam = params.get("sort");
-  const sort = sortParam === "name" || sortParam === "created" ? sortParam : "activity";
+  const sort = sortParam === "name" || sortParam === "created" || sortParam === "activity" ? sortParam : "default";
+  const sortTitle = sort === "default" ? "Working A–Z, then latest" : rowOrderTitles[sort];
   const entries = workbench.recentChats;
 
   const { matches, counts } = useMemo(() => {
@@ -135,8 +137,8 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
       if (unread) counts.unread++;
       return group === "all" || section === group || (group === "unread" && unread);
     });
-    // The workbench already orders the live list by latest activity.
-    return { matches: sort === "activity" ? filtered : ordered(filtered, sort, pins), counts };
+    // An explicit dropdown choice wins over the stable working-first default.
+    return { matches: sort === "default" ? workingFirst(filtered, asking, working) : ordered(filtered, sort, pins), counts };
   }, [entries, search, projects.of, projects.filed, projectId, waitingForProjects, hostId, agent, status, group, sort, pins, settings, seen, now, asking, working]);
 
   const filtered = Boolean(query || (!project && projectId !== "none") || hostId || agent || status || group !== "all");
@@ -226,9 +228,10 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
             </button>
           ))}
         </div>
-        <label className="sessions-sort" title={rowOrderTitles[sort]}>
+        <label className="sessions-sort" title={sortTitle}>
           <Icon name="arrowDown" size={16} />
-          <select aria-label="Sort sessions" value={sort} onChange={event => update("sort", event.target.value)}>
+          <select aria-label="Sort sessions" value={sort} onChange={event => update("sort", event.target.value === "default" ? "" : event.target.value)}>
+            <option value="default">Working A–Z, then latest</option>
             {(["activity", "created", "name"] as const).map(order => <option key={order} value={order}>{rowOrderTitles[order]}</option>)}
           </select>
         </label>
@@ -264,6 +267,7 @@ export function SessionsPage({ workbench, basePath, asking, working, wide, onSel
                 }}>
                 <span className="sessions-name">
                   <span className={unread ? "unseen" : ""} title={title}>{title}</span>
+                  <SessionDetails session={session} wrap />
                   {subtitle && <small title={subtitle} className={assigned || coordinator ? "sessions-project" : undefined}>{subtitle}</small>}
                 </span>
                 <span className="sessions-host" title={host.label}>

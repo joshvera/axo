@@ -1,4 +1,9 @@
 import { SessionBranches, type BranchCall } from "./session-branches";
+import { cloudHostId } from "./cloud-host";
+import { CloudAgentRuntime, type CloudAccount } from "./cloud-agent/runtime";
+import { cloudMcpCall } from "./cloud-agent/mcp";
+import { CloudElicitations, type CloudElicitationAnswer } from "./cloud-agent/elicitations";
+import { createCloudTools } from "./mcp/cloud-tools-bridge";
 import type { BranchDirectory } from "./branch-store";
 import { SessionQueues } from "./session-queue";
 import { ElicitationHistoryStore } from "./elicitation-history";
@@ -42,6 +47,7 @@ import {
   statusParamsSchema,
   truncateParamsSchema,
   uuid,
+  type AppendParams,
   type AppendResult,
   type Call,
   type ClientSession,
@@ -83,6 +89,7 @@ import {
 import { addColumns, migrate, type SchemaStep } from "./schema";
 import { DIRECT_CLIENT_ROLE, HostClients, isDirectClient } from "./host-clients";
 import { withoutWorkspace } from "./stored-metadata";
+import { ManagedAgentMetadata } from "./mcp/agent-metadata";
 import { PI3_FORMAT, type ClientRecord } from "@axo/protocol";
 import { z } from "zod";
 
@@ -98,9 +105,8 @@ import { z } from "zod";
  * side of AxoHostRelay. Account state lives in AxoAccountManager, reached by RPC.
  */
 
-export function hostDOName(accountId: string, hostId: string): string {
-  return `${uuid.parse(accountId)}:${uuid.parse(hostId)}`;
-}
+import { hostDOName } from "./host-do-name";
+export { hostDOName } from "./host-do-name";
 
 /** What a ClientDO learns from a HostDO, in batches. Only the newest per key is kept. */
 export type HostNotice =
@@ -126,7 +132,8 @@ export type HostSubscription = {
   elicitations: Elicitation[];
 };
 
-export type HostCommandOutcome = { result: unknown } | { error: { code: number; message: string; data?: ForkHarnessUnavailable } };
+export type { HostCommandOutcome } from "./cloud-contracts/session";
+import type { HostCommandOutcome } from "./cloud-contracts/session";
 
 /** The longest a `callHost` waits for its reply: the longest a bash may run, and a margin. */
 export const CALL_HOST_MAX_MS = APPS_LIMITS.bashMaxTimeoutMs + 30_000;
@@ -167,7 +174,7 @@ type IndexRow = {
 };
 
 type ClientStub = { notify(hostId: string, notices: HostNotice[]): Promise<boolean> };
-type AccountStub = ShareAccount & BranchDirectory & {
+type AccountStub = ShareAccount & BranchDirectory & CloudAccount & {
   contextsReady(hostId: string, generation: string): Promise<void>;
   pendingContexts(hostId: string, generation: string, after: number): Promise<{ cursor: number; sessionId: string }[]>;
   contextForHost(ref: SessionContextRequest, generation: string): Promise<SessionContext | null>;
@@ -281,6 +288,8 @@ const HOST_SCHEMA: readonly SchemaStep[] = [
     sql.exec(`CREATE TABLE IF NOT EXISTS supervision_dispatched (
       dedup_key TEXT PRIMARY KEY, dispatched_at INTEGER NOT NULL)`);
   },
+  ManagedAgentMetadata.migrate,
+  sql => { sql.exec("CREATE TABLE IF NOT EXISTS cloud_host (singleton INTEGER PRIMARY KEY CHECK(singleton=1))"); },
 ];
 /** How long a progress snapshot may wait to be saved; an idle object is evicted after longer. */
 const PROGRESS_SAVE_MS = 1_000;
@@ -317,6 +326,97 @@ const hostRemoteMethods = {
 type HostRemoteMethod = keyof typeof hostRemoteMethods;
 
 export class AxoHostDO extends AxoHostRelay {
+  private cloudRuntime: CloudAgentRuntime | null = null;
+  private cloudReady: Promise<void> | null = null;
+  private cloudQuestions: CloudElicitations | null = null;
+
+  /** Worker-internal: a deterministic virtual host cannot be registered by a daemon. */
+  async initializeCloud(accountId: string): Promise<void> {
+    const hostId = await cloudHostId(accountId);
+    if (!this.bind(accountId, hostId)) throw new Error("Cloud host identity conflict");
+    this.ctx.storage.sql.exec("INSERT OR IGNORE INTO cloud_host VALUES(1)");
+    this.cloud();
+  }
+
+  private isCloud(): boolean {
+    return this.ctx.storage.sql.exec("SELECT singleton FROM cloud_host").toArray().length > 0;
+  }
+
+  private cloud(): CloudAgentRuntime {
+    if (this.cloudRuntime) return this.cloudRuntime;
+    const identity = this.identity()!;
+    // The first cloud release could spread catalog-only thinkingLevels into pi.model. Repair
+    // only that invalid derived field; preserve user selections, instructions and history.
+    const repaired = this.ctx.storage.sql.exec<{ session_id: string }>(`UPDATE session_index
+      SET metadata_json=json_remove(metadata_json,'$.pi.model.thinkingLevels'), metadata_version=metadata_version+1
+      WHERE json_type(metadata_json,'$.pi.model.thinkingLevels') IS NOT NULL RETURNING session_id`).toArray();
+    for (const row of repaired) this.queueSession(row.session_id);
+    // In-memory approvals never survive eviction. Cancel old cards before recovering turns.
+    for (const question of this.pendingElicitations())
+      this.settleQuestion({ id: question.id, sessionId: question.sessionId, action: "cancel" });
+    this.cloudQuestions = new CloudElicitations({
+      publish: question => this.publishQuestion(question),
+      settle: answer => this.settleQuestion(answer),
+      status: (id, status) => this.reportStatus(id, status, Date.now()),
+      active: id => this.cloudRuntime?.busy(id) ?? false,
+    });
+    this.cloudRuntime = new CloudAgentRuntime({
+      sql: this.ctx.storage.sql, accountId: identity.account_id, hostId: identity.host_id,
+      env: this.env, exports: this.ctx.exports, account: this.account(),
+      transcript: {
+        binding: id => this.binding(id), store: id => this.session(id),
+        commit: async params => {
+          const result = await this.appendRecords(params);
+          if (result.outcome !== "committed") throw new Error(`Cloud append refused: ${result.outcome}`);
+        },
+      },
+      metadata: id => { const row = this.indexRow(id); return row ? this.clientSession(row).metadata : undefined; },
+      update: (id, metadata) => this.upsertMetadata(id, (this.indexRow(id)?.metadata_version ?? 0) + 1, metadata, false),
+      progress: (id, slot, snapshot) => {
+        this.setProgress(id, slot, snapshot);
+        this.queue({ kind: "progress", sessionId: id, slot, snapshot });
+      },
+      status: (id, status) => this.reportStatus(id, status, Date.now()),
+      currentStatus: id => this.effectiveStatus(id),
+      waitUntil: promise => this.ctx.waitUntil(promise),
+      workChanged: () => this.ctx.waitUntil(this.schedule()),
+      tools: (sessionId, signal) => createCloudTools({ accountId: identity.account_id, hostId: identity.host_id, sessionId,
+        env: this.env, exports: this.ctx.exports, signal,
+        elicitation: (args, signal) => this.cloudQuestions!.create(args, sessionId, signal) }),
+      event: outcome => recordApiEvent({ event: "cloud_turn", outcome }),
+      context: async (sessionId, commandId) => {
+        const ref = { hostId: identity.host_id, sessionId, ...(commandId ? { commandId } : {}) };
+        const context = await this.account().contextForHost(ref, identity.host_id);
+        if (!context) throw new Error("Cloud session assignment could not be confirmed");
+        if (context.revision && !await this.account().confirmContext(ref, identity.host_id, context.revision))
+          throw new Error("Cloud session assignment changed");
+        return context;
+      },
+      readSource: async (hostId, sessionId, epoch, through) => {
+        const hosts = await this.account().clientHosts();
+        if (!hosts.some(host => host.hostId === hostId)) throw new Error("Source host is not in this account");
+        const binding = { accountId: identity.account_id, hostId, sessionId };
+        const store = this.ctx.exports.AxoSessionDO.getByName(sessionDOName(identity.account_id, hostId, sessionId));
+        const records: ClientRecord[] = [];
+        let bytes = 0;
+        let after = 0;
+        while (after < through) {
+          const page = await store.read(binding, { epoch, after, limit: Math.min(64, through - after) });
+          if (page.kind !== "records" || page.epoch !== epoch || !page.records.length) throw new Error("Source transcript changed");
+          for (const record of page.records) {
+            bytes += record.line.length;
+            if (bytes > 8 * 1024 * 1024) throw new Error("Cloud branch exceeds the supported copy size");
+            records.push(record);
+          }
+          after = page.records.at(-1)!.cursor;
+        }
+        return records;
+      },
+    });
+    this.cloudReady = this.cloudRuntime.recover().then(() => this.schedule());
+    this.ctx.waitUntil(this.cloudReady);
+    return this.cloudRuntime;
+  }
   /** The newest progress snapshot per Session and slot; never stored (RFD0018, Ephemeral progress). */
   /**
    * What each Session's agent is doing (progress slots) and its status, as the Mac last said. Held
@@ -362,10 +462,14 @@ export class AxoHostDO extends AxoHostRelay {
   private readonly queues: SessionQueues;
   private readonly history: ElicitationHistoryStore;
   private readonly branches: SessionBranches;
+  private readonly agentMetadata: ManagedAgentMetadata;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     migrate(ctx.storage, HOST_SCHEMA);
+    this.agentMetadata = new ManagedAgentMetadata(ctx.storage.sql,
+      () => ctx.storage.sql.exec<IndexRow>("SELECT * FROM session_index").toArray().map(row => this.clientSession(row)),
+      sessionId => this.queueSession(sessionId));
     this.history = new ElicitationHistoryStore(ctx.storage.sql, resolved =>
       this.queue({ kind: "elicitationResolved", resolved }, true));
     this.loadActivity();
@@ -391,7 +495,7 @@ export class AxoHostDO extends AxoHostRelay {
     this.queues = new SessionQueues(ctx, {
       status: (sessionId) => {
         const id = this.identity()?.host_id;
-        if (!id || !this.active(id) || !this.queueEligible(sessionId)) return;
+        if (!id || (!this.isCloud() && !this.active(id)) || !this.queueEligible(sessionId)) return;
         if (this.pendingElicitations().some(request => request.sessionId === sessionId)) return;
         return this.statuses.get(sessionId);
       },
@@ -399,7 +503,7 @@ export class AxoHostDO extends AxoHostRelay {
       schedule: () => this.schedule(),
       dispatch: (sessionId, commandId, text, attachments, steer) => {
         const hostId = this.identity()!.host_id;
-        const hostGeneration = this.active(hostId)?.route.generation;
+        const hostGeneration = this.presence().hostGeneration;
         if (!hostGeneration) return Promise.resolve({ error: { code: -32005, message: "Host offline" } });
         return this.command("axo.remote.session.prompt", {
           target: { hostId, hostGeneration }, sessionId, commandId, text,
@@ -427,6 +531,7 @@ export class AxoHostDO extends AxoHostRelay {
       leaseMs: () => signInLeaseMs(this.env),
     });
     this.reconcile();
+    if (this.isCloud()) this.cloud();
   }
 
   // ─── Socket admission and registration ─────────────────────────────────────
@@ -580,22 +685,7 @@ export class AxoHostDO extends AxoHostRelay {
     if (call.method === ELICITATION_METHODS.requested) {
       const parsed = elicitationSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
-      const remembered = this.rememberElicitation(parsed.data);
-      if (remembered === "rejected") return true;
-      await this.schedule();
-      recordApiEvent({ event: "elicitation_requested", kind: parsed.data.kind });
-      this.queue({ kind: "elicitationRequested", elicitation: parsed.data }, true);
-      if (remembered === "added" && parsed.data.expiresAt > Date.now()) {
-        this.cancelPendingAttentionTimer(parsed.data.sessionId);
-        this.scheduleSupervisionSignal(parsed.data.sessionId, {
-          kind: "blocked",
-          eventKey: `elicitation:${parsed.data.sessionId}:${parsed.data.id}`,
-          elicitationId: parsed.data.id,
-          elicitationKind: parsed.data.kind,
-          title: parsed.data.title ?? null,
-          message: parsed.data.message,
-        });
-      }
+      this.publishQuestion(parsed.data);
       return true;
     }
     if (call.method === "axo.elicitation.formAnswer") {
@@ -609,48 +699,14 @@ export class AxoHostDO extends AxoHostRelay {
     if (call.method === ELICITATION_METHODS.resolved) {
       const parsed = elicitationResolvedSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
-      const pending = this.pendingElicitations().find(question => question.id === parsed.data.id);
-      const identity = this.identity();
-      if (pending && pending.sessionId !== parsed.data.sessionId) return true;
-      this.cancelPendingAttentionTimer(parsed.data.sessionId);
-      this.ctx.storage.transactionSync(() => {
-        this.history.settled(parsed.data);
-        if (pending && identity) {
-          this.ctx.storage.sql.exec("INSERT OR REPLACE INTO settled_requests (id, expires_at) VALUES (?, ?)", pending.id, Date.now() + 24 * 60 * 60_000);
-          const route: PushRoute = { accountId: identity.account_id, hostId: identity.host_id,
-            sessionId: pending.sessionId, requestId: pending.id, expiresAt: Date.now() + 24 * 60 * 60_000 };
-          this.ctx.storage.sql.exec("INSERT OR IGNORE INTO resolution_push (id, route_json, next_at) VALUES (?, ?, ?)",
-            pending.id, JSON.stringify(route), Date.now() + 1);
-        }
-        this.ctx.storage.sql.exec("DELETE FROM pending_elicitations WHERE id = ?", parsed.data.id);
-      });
-      await this.schedule();
-      recordApiEvent({ event: "elicitation_resolved", outcome: parsed.data.action });
-      this.queue({ kind: "elicitationResolved", resolved: parsed.data }, true);
-      if (this.statuses.get(parsed.data.sessionId) === "ready") this.queues.status(parsed.data.sessionId, "ready");
+      this.settleQuestion(parsed.data);
       return true;
     }
     if (call.method === HOST_SYNC_METHODS.status) {
       const parsed = statusParamsSchema.safeParse(call.params);
       if (!parsed.success || !this.ready(peer)) return true;
       const { sessionId, status, at } = parsed.data;
-      const previousAt = this.statusUpdatedAt.get(sessionId);
-      if (previousAt !== undefined && at < previousAt) return true;
-      const before = this.effectiveStatus(sessionId);
-      const hadWork = before === "working" || (before === "starting" && this.workedSinceStart.has(sessionId));
-      this.statusUpdatedAt.set(sessionId, at);
-      this.statuses.set(sessionId, status);
-      this.ctx.storage.sql.exec(`INSERT INTO session_statuses (session_id, status) VALUES (?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET status = excluded.status`, sessionId, status);
-      if (status === "ready" || status === "unavailable") {
-        this.activeToolCalls.delete(sessionId);
-        this.activeTurns.delete(sessionId);
-        this.clearWorkProgress(sessionId);
-      }
-      const row = this.indexRow(sessionId);
-      if (row) this.queue({ kind: "session", session: this.clientSession(row) });
-      this.queues.status(sessionId, status);
-      this.handleSupervisionStatusTransition(sessionId, before, status, hadWork, at);
+      this.reportStatus(sessionId, status, at);
       return true;
     }
     return false;
@@ -754,10 +810,16 @@ export class AxoHostDO extends AxoHostRelay {
     if (!input.success || !this.ready(peer)) throw new JSONRPCErrorException("Invalid append", -32602);
     const { sessionId } = input.data;
     if (!this.indexRow(sessionId)) throw new JSONRPCErrorException("Unknown Session; sync first", -32602);
-    this.distrust(sessionId);
-    const result = await this.session(sessionId).append(this.binding(sessionId), input.data, this.currentFence());
-    recordApiEvent({ event: "session_append", outcome: result.outcome, records: input.data.records.length });
     this.renewRoute(peer);
+    return this.appendRecords(input.data);
+  }
+
+  /** The physical relay and cloud runtime share exactly the same commit/fanout/activity path. */
+  private async appendRecords(params: AppendParams): Promise<AppendResult> {
+    const { sessionId } = params;
+    this.distrust(sessionId);
+    const result = await this.session(sessionId).append(this.binding(sessionId), params, this.currentFence());
+    recordApiEvent({ event: "session_append", outcome: result.outcome, records: params.records.length });
     // Whatever the outcome, the answer says what the SessionDO holds, fenced: it verifies the row.
     this.adoptFence(result.fence);
     if (result.outcome !== "committed") {
@@ -775,7 +837,7 @@ export class AxoHostDO extends AxoHostRelay {
     }
     // The records it just committed go to protocol 3's sockets from here, with no read
     // (pushFromAppend). Those sends happen before the first await; axod's answer waits for no read.
-    const committed = committedRecords(input.data, result.count, result.added);
+    const committed = committedRecords(params, result.count, result.added);
     const liveTerminal = this.noteCommittedActivity(sessionId, result.epoch, committed);
     this.refreshHead(sessionId, result.epoch, result.count, result.chain, true);
     const after = this.effectiveStatus(sessionId);
@@ -941,6 +1003,14 @@ export class AxoHostDO extends AxoHostRelay {
     const presence = this.presence();
     if (!presence.online) return { error: { code: -32005, message: "Host offline; nothing sent" } };
     if (parsed.data.target.hostGeneration !== presence.hostGeneration) return { error: { code: -32002, message: "Stale host" } };
+    if (parsed.data.target.hostId !== this.identity()?.host_id) return { error: { code: -32002, message: "Stale host" } };
+    if (this.isCloud()) {
+      this.cloud();
+      if (parsed.data.sealed || parsed.data.device || !this.cloudQuestions!.resolve({
+        elicitationId: parsed.data.elicitationId, action: parsed.data.action, ...(parsed.data.content !== undefined ? { content: parsed.data.content } : {}),
+      })) return { error: { code: ELICITATION_ERRORS.notPending, message: "Already answered, invalid answer, or no longer asked" } };
+      return { result: { resolved: true } };
+    }
     const question = this.pendingElicitations().find(elicitation => elicitation.id === parsed.data.elicitationId);
     if (!question)
       return { error: { code: ELICITATION_ERRORS.notPending, message: "Already answered, or no longer asked" } };
@@ -1047,6 +1117,17 @@ export class AxoHostDO extends AxoHostRelay {
       if (!hosts.some(({ hostId }) => hostId === sourceHostId) || !hosts.some(({ hostId }) => hostId === target.hostId))
         return { error: { code: -32602, message: "Invalid fork hosts" } };
     }
+    if (this.isCloud()) {
+      if (parsed.data.target.hostId !== identity.host_id || parsed.data.target.hostGeneration !== identity.host_id)
+        return { error: { code: -32002, message: "Stale cloud host" } };
+      if (remote === "axo.remote.session.close") {
+        const coordinator = await this.account().coordinatorProject({ hostId: identity.host_id, sessionId: (parsed.data as z.infer<typeof hostRemoteMethods["axo.remote.session.close"]>).sessionId });
+        if (coordinator) return { error: { code: -32602, message: "Choose another coordinator in Projects before archiving this session." } };
+      }
+      const runtime = this.cloud();
+      await this.cloudReady;
+      return runtime.remote(remote, parsed.data);
+    }
     const active = this.active(identity.host_id);
     if (!active) return { error: { code: -32005, message: "Host offline; nothing queued" } };
     if (parsed.data.target.hostId !== identity.host_id || parsed.data.target.hostGeneration !== active.route.generation)
@@ -1141,6 +1222,12 @@ export class AxoHostDO extends AxoHostRelay {
    */
   async callHost({ method, params, deadlineMs }: CallHostRequest): Promise<HostCommandOutcome> {
     const identity = this.identity();
+    if (identity && this.isCloud()) {
+      const runtime = this.cloud();
+      await this.cloudReady;
+      if (method === "axo.remote.mcp" && isPlainObject(params)) return cloudMcpCall(runtime, params.frame, args => this.cloudElicitation(args));
+      return runtime.remote(method, isPlainObject(params) ? params : {});
+    }
     const active = identity ? this.active(identity.host_id) : undefined;
     if (!active || !active.route.ready || !active.route.generation) {
       recordApiEvent({ event: "host_call", outcome: "offline" });
@@ -1187,6 +1274,59 @@ export class AxoHostDO extends AxoHostRelay {
     access?: "all" | "owned";
   }): Promise<HostCommandOutcome> {
     const identity = this.identity();
+    if (!identity || identity.account_id !== input.accountId)
+      return { error: { code: -32005, message: "Host unavailable; nothing sent" } };
+    const outcome = await this.agentMetadata.call(input, this.presence().online, forwarded => this.forwardMcpCall(forwarded));
+    await this.indexMcpFork(input.frame, outcome);
+    // Durable logs created before attaching compute belong to the creating principal too.
+    if (this.isCloud() && "result" in outcome) {
+      const createdId = extractMcpCreatedSessionId(input.frame, outcome.result);
+      if (createdId) this.agentMetadata.authorizeCreation(input.clientId, createdId);
+    }
+    return outcome;
+  }
+
+  /** Both the virtual daemon and physical daemons contribute forks to the same account index. */
+  private async indexMcpFork(frame: unknown, outcome: HostCommandOutcome): Promise<void> {
+    if (!isPlainObject(frame) || frame.method !== "tools/call" || !isPlainObject(frame.params)
+      || frame.params.name !== "sessions_fork" || !isPlainObject(frame.params.arguments)
+      || !("result" in outcome)) return;
+    const sourceId = sessionIdSchema.safeParse(frame.params.arguments.sourceSessionId);
+    const childId = extractMcpCreatedSessionId(frame, outcome.result);
+    const identity = this.identity();
+    if (!sourceId.success || !childId || !identity) return;
+    const entry = (id: string): BranchEntry => {
+      const row = this.indexRow(id);
+      const metadata = row && this.clientSession(row).metadata;
+      return { hostId: identity.host_id, sessionId: id, branchId: id,
+        name: metadata?.name ?? "Session", createdAt: metadata?.createdAt ?? 0 };
+    };
+    await this.account().branchRecordFork(entry(sourceId.data), entry(childId),
+      typeof frame.params.arguments.atSeq === "number" ? frame.params.arguments.atSeq : 0);
+  }
+
+  private async forwardMcpCall(input: {
+    accountId: string;
+    clientId: string;
+    frame: unknown;
+    deadlineMs: number;
+    access?: "all" | "owned";
+  }): Promise<HostCommandOutcome> {
+    const identity = this.identity();
+    if (identity && this.isCloud()) {
+      if (input.accountId !== identity.account_id) return { error: { code: -32602, message: "Account identity conflict" } };
+      const runtime = this.cloud();
+      await this.cloudReady;
+      const frame = input.frame;
+      if (isPlainObject(frame) && frame.method === "tools/call" && isPlainObject(frame.params)
+        && (frame.params.name === "agents_delete" || frame.params.name === "sessions_delete") && isPlainObject(frame.params.arguments)) {
+        const id = frame.params.arguments.agentId ?? frame.params.arguments.sessionId;
+        if (typeof id === "string" && await this.account().coordinatorProject({ hostId: identity.host_id, sessionId: id }))
+          return { error: { code: -32602, message: "Choose another coordinator in Projects before archiving this session." } };
+      }
+      return cloudMcpCall(runtime, frame, args => this.cloudElicitation(args),
+        id => input.access === "all" || this.agentMetadata.visible(input.clientId, id));
+    }
     const active = identity ? this.active(identity.host_id) : undefined;
     if (!identity || !active || !active.route.ready || !active.route.generation) {
       recordApiEvent({ event: "host_call", outcome: "offline" });
@@ -1410,12 +1550,32 @@ export class AxoHostDO extends AxoHostRelay {
 
   presence() {
     const identity = this.identity();
+    if (identity && this.isCloud()) return { online: true, hostGeneration: identity.host_id };
     return identity ? this.presenceOfMachine(identity.host_id) : { online: false, hostGeneration: null };
   }
 
   // ─── What each Session is doing ────────────────────────────────────────────
 
   /** Reads back what the Mac last said each Session is doing, when the object wakes. */
+  private reportStatus(sessionId: string, status: SessionStatus, at: number): void {
+    const previousAt = this.statusUpdatedAt.get(sessionId);
+    if (previousAt !== undefined && at < previousAt) return;
+    const before = this.effectiveStatus(sessionId);
+    const hadWork = before === "working" || (before === "starting" && this.workedSinceStart.has(sessionId));
+    this.statusUpdatedAt.set(sessionId, at);
+    this.statuses.set(sessionId, status);
+    this.ctx.storage.sql.exec(`INSERT INTO session_statuses (session_id, status) VALUES (?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET status = excluded.status`, sessionId, status);
+    if (status === "ready" || status === "unavailable") {
+      this.activeToolCalls.delete(sessionId);
+      this.activeTurns.delete(sessionId);
+      this.clearWorkProgress(sessionId);
+    }
+    this.queueSession(sessionId);
+    this.queues.status(sessionId, status);
+    this.handleSupervisionStatusTransition(sessionId, before, status, hadWork, at);
+  }
+
   private loadActivity(): void {
     const sql = this.ctx.storage.sql;
     for (const row of sql.exec<{ session_id: string; status: string }>("SELECT session_id, status FROM session_statuses").toArray()) {
@@ -1687,7 +1847,7 @@ export class AxoHostDO extends AxoHostRelay {
       }
 
       const active = this.active(identity.host_id);
-      const online = Boolean(active?.route.ready && active.route.generation);
+      const online = this.isCloud() || Boolean(active?.route.ready && active.route.generation);
       if (online) {
         const call = await this.mcpCall({
           accountId: input.accountId,
@@ -1911,6 +2071,52 @@ export class AxoHostDO extends AxoHostRelay {
    * What the Mac is asking now, oldest first. One past its expiry is dropped: the Mac gives it up
    * then, and its `resolved` may have been lost with a socket.
    */
+  private cloudElicitation(args: Record<string, unknown>) {
+    const sessionId = sessionIdSchema.parse(args.sessionId);
+    if (this.assistantSessionState(sessionId) !== "active") throw new Error("Unknown or archived cloud session");
+    return this.cloudQuestions!.create(args, sessionId);
+  }
+
+  private publishQuestion(question: Elicitation): boolean {
+    const remembered = this.rememberElicitation(question);
+    if (remembered === "rejected") return false;
+    this.ctx.waitUntil(this.schedule());
+    recordApiEvent({ event: "elicitation_requested", kind: question.kind });
+    this.queue({ kind: "elicitationRequested", elicitation: question }, true);
+    if (remembered === "added" && question.expiresAt > Date.now()) {
+      this.cancelPendingAttentionTimer(question.sessionId);
+      this.scheduleSupervisionSignal(question.sessionId, {
+        kind: "blocked", eventKey: `elicitation:${question.sessionId}:${question.id}`,
+        elicitationId: question.id, elicitationKind: question.kind,
+        title: question.title ?? null, message: question.message,
+      });
+    }
+    return true;
+  }
+
+  private settleQuestion(answer: ElicitationResolved | CloudElicitationAnswer): void {
+    const pending = this.pendingElicitations().find(question => question.id === answer.id);
+    if (pending && pending.sessionId !== answer.sessionId) return;
+    const identity = this.identity();
+    this.cancelPendingAttentionTimer(answer.sessionId);
+    this.ctx.storage.transactionSync(() => {
+      this.history.settled(answer);
+      if (pending && identity) {
+        this.ctx.storage.sql.exec("INSERT OR REPLACE INTO settled_requests (id, expires_at) VALUES (?, ?)", pending.id, Date.now() + 24 * 60 * 60_000);
+        const route: PushRoute = { accountId: identity.account_id, hostId: identity.host_id,
+          sessionId: pending.sessionId, requestId: pending.id, expiresAt: Date.now() + 24 * 60 * 60_000 };
+        this.ctx.storage.sql.exec("INSERT OR IGNORE INTO resolution_push (id, route_json, next_at) VALUES (?, ?, ?)",
+          pending.id, JSON.stringify(route), Date.now() + 1);
+      }
+      this.ctx.storage.sql.exec("DELETE FROM pending_elicitations WHERE id=?", answer.id);
+    });
+    this.ctx.waitUntil(this.schedule());
+    recordApiEvent({ event: "elicitation_resolved", outcome: answer.action });
+    // Field values remain in authenticated history/tool results, never resolution broadcasts.
+    this.queue({ kind: "elicitationResolved", resolved: { id: answer.id, sessionId: answer.sessionId, action: answer.action } }, true);
+    if (this.statuses.get(answer.sessionId) === "ready") this.queues.status(answer.sessionId, "ready");
+  }
+
   private pendingElicitations(): Elicitation[] {
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM pending_elicitations WHERE expires_at <= ?", Date.now());
@@ -2009,7 +2215,7 @@ export class AxoHostDO extends AxoHostRelay {
   /** Only called from the source HostDO, after checking both computers against the account. */
   async copyBranch(params: BranchCall): Promise<HostCommandOutcome> {
     const { hostId, hostGeneration } = params.target;
-    if (hostId !== this.identity()?.host_id || this.active(hostId)?.route.generation !== hostGeneration)
+    if (hostId !== this.identity()?.host_id || this.presence().hostGeneration !== hostGeneration)
       return { error: { code: -32005, message: "Destination computer is offline or has reconnected." } };
     const outcome = await this.callHost({ method: "axo.remote.session.branch", params, deadlineMs: 60_000 });
     if ("result" in outcome) {
@@ -2052,8 +2258,12 @@ export class AxoHostDO extends AxoHostRelay {
   }
 
   protected override nextWorkDeadline(): number | null {
-    return this.ctx.storage.sql.exec<{ deadline: number | null }>(
+    const deadline = this.ctx.storage.sql.exec<{ deadline: number | null }>(
       "SELECT MIN(next_at) AS deadline FROM (SELECT next_at FROM request_push UNION ALL SELECT next_at FROM resolution_push UNION ALL SELECT next_at FROM inbox_drain UNION ALL SELECT next_at FROM session_queues WHERE next_at IS NOT NULL)").one().deadline;
+    // An admitted cloud turn keeps a durable wakeup even if this isolate disappears. The
+    // constructor reconciles interrupted work on that wakeup; idle hosts never poll.
+    const cloudDeadline = this.cloudRuntime?.hasWork() ? Date.now() + 30_000 : null;
+    return deadline === null ? cloudDeadline : cloudDeadline === null ? deadline : Math.min(deadline, cloudDeadline);
   }
 
   protected override async runScheduledWork(): Promise<void> {
@@ -2190,7 +2400,8 @@ export class AxoHostDO extends AxoHostRelay {
   // ─── Helpers ───────────────────────────────────────────────────────────────
 
   private clientSession(row: IndexRow): ClientSession {
-    const metadata = sessionMetadataSchema.parse(JSON.parse(row.metadata_json));
+    const { purpose: _purpose, statusText: _statusText, ...hostMetadata } = sessionMetadataSchema.parse(JSON.parse(row.metadata_json));
+    const metadata = { ...hostMetadata, ...this.agentMetadata.fields(row.session_id) };
     return {
       hostId: this.identity()!.host_id,
       sessionId: row.session_id,

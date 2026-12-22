@@ -644,18 +644,19 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
       assert.deepEqual(await row.evaluate(el => Array.from(el.children, child => child.classList[0])),
         ["chat-row-name", "chat-row-marker"]);
     }
-    // The host is still selectable next to the message.
+    // A new chat selects its destination on the shelf above the message card.
     const composer = page.locator(".conversation-footer .composer");
+    const destination = page.locator(".new-session-shelf");
     await page.getByLabel("Message").fill("Check the disk");
-    await composer.getByRole("button", { name: "Host: Browser fixture Mac" }).click();
+    await destination.getByRole("button", { name: "Host: Browser fixture Mac" }).click();
     const startOn = page.getByRole("menu", { name: "Start on" });
     await shot("new-chat-host-menu");
     await startOn.getByRole("menuitemradio", { name: /Mac Studio/ }).click();
-    await expect(composer.getByRole("button", { name: "Host: Mac Studio" }));
+    await expect(destination.getByRole("button", { name: "Host: Mac Studio" }));
     assert.equal(await page.getByLabel("Message").inputValue(), "Check the disk", "what is typed comes along");
-    await composer.getByRole("button", { name: "Host: Mac Studio" }).click();
+    await destination.getByRole("button", { name: "Host: Mac Studio" }).click();
     await startOn.getByRole("menuitemradio", { name: /Browser fixture Mac/ }).click();
-    await expect(composer.getByRole("button", { name: "Host: Browser fixture Mac" }));
+    await expect(destination.getByRole("button", { name: "Host: Browser fixture Mac" }));
     await page.getByLabel("Message").fill("");
 
     // A chat's history: words, Markdown and the tools Pi used.
@@ -668,7 +669,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await expect(tool.getByLabel("Completed"));
     // Output stays folded until asked for.
     assert.equal(await tool.getByText("On branch main").count(), 0);
-    await tool.getByRole("button", { name: /^bash git status/ }).click();
+    await tool.getByRole("button", { name: /^Ran command git status/ }).click();
     await expect(tool.getByLabel("Input").getByText("$ git status"));
     await expect(tool.getByText("On branch main"));
     await shot("history");
@@ -1053,7 +1054,7 @@ test("browser chats with Axo on a Mac: history, live replies, new chats, info, a
     await machines.getByRole("button", { name: /^Leo's Studio/ }).click();
     await preferences.waitFor({ state: "hidden" });
     await expect(page.getByRole("heading", { name: "New chat", exact: true }));
-    await expect(composer.getByRole("button", { name: "Host: Leo's Studio" }));
+    await expect(destination.getByRole("button", { name: "Host: Leo's Studio" }));
     await expect(chats.getByRole("button", { name: /^Browser Agent/ }));
 
     // On a phone-sized screen the layers stack: the conversation first, the chats a swipe or a tap away.
