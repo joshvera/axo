@@ -47,6 +47,31 @@ final class DraftModelSelectionTests: XCTestCase {
     channel.reply(to: set.id, result: #"{"saved":true}"#)
   }
 
+  func testAntigravityDraftUsesHostDefaultButActiveSessionAcceptsAdvertisedModels() async throws {
+    let host = Mac("A", online: true)
+    let world = try await world([host])
+    let phone = try XCTUnwrap(world.workbench)
+    phone.select(host: host.id, session: nil)
+    phone.chooseAgent(.agy)
+    let draft = try XCTUnwrap(phone.selection)
+    phone.chooseModel(model, thinkingLevel: .high, for: draft)
+    XCTAssertNil(phone.modelChoice(for: draft))
+
+    let active = try XCTUnwrap(phone.current)
+    active.update([RemoteSession(hostId: host.id, sessionId: 1, status: .ready, agent: .agy)])
+    let channel = try await world.transport.channel()
+    let loading = Task { await active.loadModels(in: 1) }
+    let read = try await channel.nextRequest("axo.remote.session.models")
+    channel.reply(to: read.id, result: catalog)
+    let choices = await loading.value
+    XCTAssertEqual(choices, [model])
+    let switching = Task { await active.setModel(model, in: 1) }
+    let change = try await channel.nextRequest("axo.remote.session.model.set")
+    XCTAssertEqual(change.params["model"] as? [String: String], ["provider": "test", "id": "reasoner"])
+    channel.reply(to: change.id, result: #"{"saved":true}"#)
+    await switching.value
+  }
+
   func testInspectingAHostCatalogCreatesNoChatAndChangesNoExistingModel() async throws {
     let host = Mac("A", online: true)
     let world = try await world([host])

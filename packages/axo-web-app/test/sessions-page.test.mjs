@@ -437,7 +437,7 @@ test("a session keeps the question and selected choices in place after an indefi
 test("search and Sessions show each reported agent logo and leave older sessions unbranded", {
   skip: !existsSync(chromePath) && "Set CHROME_PATH to run this browser test", timeout: 60_000,
 }, async () => {
-  const agents = ["pi", "codex", "opencode", "claude-code"];
+  const agents = ["pi", "codex", "opencode", "claude-code", "agy"];
   const sessions = [...agents, undefined].map((agent, i) => {
     const row = listed(sid(i + 1), `Build ${i + 1}`, 1);
     if (agent) row.metadata.agent = agent;

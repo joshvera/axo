@@ -525,7 +525,7 @@ private struct ModelMenu: View {
               .padding(10).accessibilityIdentifier("model-retry")
           }
           if pi.catalogOnly {
-            Text("Claude Code’s advertised models. Choose the model in Claude Code.")
+            Text("Choose the model in the agent’s own settings.")
               .font(.footnote).foregroundStyle(.secondary).padding(10)
           }
           if let models = pi.models {

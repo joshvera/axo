@@ -187,8 +187,12 @@ export const hostSessionsPublishSchema = z.object({
 });
 const emptyParamsSchema = z.object({}).strict();
 const subscriptionIdSchema = z.object({ subscriptionId: z.uuid() }).strict();
-export const agentKindSchema = z.enum(["pi", "codex", "opencode", "claude-code"]);
+export const agentKindSchema = z.enum(["pi", "codex", "opencode", "claude-code", "agy"]);
 export type AgentKind = z.infer<typeof agentKindSchema>;
+
+export function supportsDraftModel(agent: AgentKind): boolean {
+  return agent !== "claude-code" && agent !== "agy";
+}
 
 export const creationNameSchema = z.string().min(1).max(80)
   .regex(/^[^\u0000-\u001f\u007f-\u009f]+$/u)
@@ -203,7 +207,7 @@ const forkSnapshotSchema = sessionTargetSchema.extend({
 }).strict();
 const shellTargetSchema = sessionTargetSchema.extend({ shellId: shellIdSchema }).strict();
 
-export const availableAgentsSchema = z.object({ agents: z.array(z.enum(["pi", "codex", "opencode", "claude-code"])).max(4) }).strict();
+export const availableAgentsSchema = z.object({ agents: z.array(agentKindSchema).max(agentKindSchema.options.length) }).strict();
 
 export const hostV1Methods = {
   "axo.remote.agents.list": targetSchema,

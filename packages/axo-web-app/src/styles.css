@@ -53,7 +53,7 @@ button:disabled { cursor: default; }
 .icon { display: block; flex: none; }
 .agent-logo { display: inline-flex; flex: none; align-items: center; }
 [data-brand="pi"] { flex: none; }
-[data-brand="codex"], [data-brand="opencode"] { color: color-mix(in srgb, var(--text) 82%, transparent); }
+[data-brand="codex"], [data-brand="opencode"], [data-brand="agy"] { color: color-mix(in srgb, var(--text) 82%, transparent); }
 [data-brand="claude-code"] { color: light-dark(#c85d3b, #ed9478); }
 .spacer { flex: 1; }
 .app-loading { display: grid; width: 100%; height: 100%; place-items: center; color: var(--secondary); font-size: 14px; }
