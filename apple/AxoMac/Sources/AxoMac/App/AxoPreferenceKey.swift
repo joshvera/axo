@@ -6,6 +6,7 @@ enum AxoPreferenceKey {
   static let sidebarIsCollapsed = "terminalSidebarIsCollapsed.v2"
   static let assistantTalkKey = "assistant.talkKey.v1"
   static let assistantAttachVoice = "assistantAttachVoice"
+  static let quickOpenShortcut = "quickOpen.shortcut.v1"
   static var includesVoiceRecording: Bool {
     UserDefaults.standard.object(forKey: assistantAttachVoice) as? Bool ?? true
   }
@@ -33,7 +34,7 @@ enum AxoPreferenceKey {
   static let setupAcknowledgedIssues = "setup.acknowledgedIssues.v1"
 
   static let all = [
-    sidebarIsCollapsed, assistantTalkKey, assistantAttachVoice, zenMode, selectedSession,
+    sidebarIsCollapsed, assistantTalkKey, assistantAttachVoice, quickOpenShortcut, zenMode, selectedSession,
     automaticPiRestart, appearanceTheme, scrollSensitivity,
     preventSystemSleep, sidebarMacs, pinnedSessions, seenSessions, seenSessionsBaseline,
     sidebarGrouping, developerToolsPromptDeclined, cliCommandSetupOffered,

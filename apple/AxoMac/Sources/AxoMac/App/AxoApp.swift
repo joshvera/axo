@@ -171,7 +171,7 @@ private struct AxoMenu: View {
     Divider()
 
     Button("Ask Axo") { DispatchQueue.main.async { askAxo() } }
-    Button("Sessions…  ⌥Space") { showPanel() }
+    Button(QuickOpen.shared.menuItemTitle) { showPanel() }
     Button("New Session") { sessions.startSession(named: nil) }
     if !sessions.sessions.isEmpty {
       Menu("Open in Ghostty") {

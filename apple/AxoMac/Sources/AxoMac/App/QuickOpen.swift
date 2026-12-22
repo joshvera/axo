@@ -2,6 +2,7 @@ import AppKit
 import AxoProtocol
 import AxoSearch
 import Carbon.HIToolbox
+import Observation
 import SwiftUI
 
 /// One row of the Sessions panel.
@@ -69,31 +70,94 @@ enum TypedSessionName {
 }
 
 /// Spotlight for Sessions: centered on the main screen over every app, recent Sessions first.
-/// Type to narrow them; Return opens the selection in Ghostty, or starts a new Session named
-/// after the text when nothing matches. ⌥Space anywhere, a Dock click and the menu show it.
-@MainActor
+/// Type to narrow them; Return opens the selection in your terminal, or starts a new Session named
+/// after the text when nothing matches. The global shortcut (default ⌥Space), a Dock click and the
+/// menu show it.
+@MainActor @Observable
 final class QuickOpen: NSObject, NSWindowDelegate {
   static let shared = QuickOpen()
   static let size = NSSize(width: 680, height: 460)
-  private var panel: NSPanel?
-  private var hotKey: EventHotKeyRef?
-  private var handler: EventHandlerRef?
-  private weak var sessions: SessionsModel?
+  private(set) var shortcut: QuickOpenShortcut?
+  private(set) var registrationFailed = false
 
-  /// Registers ⌥Space system-wide. Carbon hot keys need no Accessibility permission.
+  @ObservationIgnored private var panel: NSPanel?
+  @ObservationIgnored private var hotKey: EventHotKeyRef?
+  @ObservationIgnored private var handler: EventHandlerRef?
+  @ObservationIgnored private weak var sessions: SessionsModel?
+  @ObservationIgnored private var isInstalled = false
+  @ObservationIgnored private var isRecording = false
+
+  var menuItemTitle: String {
+    guard let shortcut else { return "Sessions…" }
+    return "Sessions…  \(shortcut.displayString)"
+  }
+
+  private override init() {
+    shortcut = QuickOpenShortcut.load()
+    super.init()
+  }
+
+  /// Registers the configured global shortcut system-wide. Carbon hot keys need no Accessibility
+  /// permission.
   func install(sessions: SessionsModel) {
     self.sessions = sessions
-    guard hotKey == nil else { return }
-    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+    guard !isInstalled else { return }
+    isInstalled = true
+    installHandlerIfNeeded()
+    reregisterHotKey()
+  }
+
+  /// Persists a new global shortcut (or `nil` to disable) and immediately re-registers the
+  /// Carbon hot key.
+  func setShortcut(_ newShortcut: QuickOpenShortcut?) {
+    if shortcut != newShortcut {
+      shortcut = newShortcut
+    }
+    QuickOpenShortcut.save(newShortcut)
+    reregisterHotKey()
+  }
+
+  /// Temporarily suspends the active global hot key while the user records a new shortcut in
+  /// Settings so pressing the current binding does not open the panel.
+  func setRecording(_ recording: Bool) {
+    guard isRecording != recording else { return }
+    isRecording = recording
+    reregisterHotKey()
+  }
+
+  private func installHandlerIfNeeded() {
+    guard handler == nil else { return }
+    var spec = EventTypeSpec(
+      eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
     InstallEventHandler(
       GetApplicationEventTarget(),
       { _, _, _ in
         DispatchQueue.main.async { MainActor.assumeIsolated { QuickOpen.shared.toggle() } }
         return noErr
       }, 1, &spec, nil, &handler)
+  }
+
+  private func unregisterHotKey() {
+    if let existing = hotKey {
+      UnregisterEventHotKey(existing)
+      hotKey = nil
+    }
+  }
+
+  private func reregisterHotKey() {
+    unregisterHotKey()
+    guard isInstalled, !isRecording, let shortcut else {
+      if registrationFailed { registrationFailed = false }
+      return
+    }
+    installHandlerIfNeeded()
     let id = EventHotKeyID(signature: OSType(0x4158_4F51), id: 1)  // "AXOQ"
-    RegisterEventHotKey(
-      UInt32(kVK_Space), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
+    let status = RegisterEventHotKey(
+      shortcut.keyCode, shortcut.carbonModifiers, id, GetApplicationEventTarget(), 0, &hotKey)
+    let failed = status != noErr
+    if registrationFailed != failed {
+      registrationFailed = failed
+    }
   }
 
   func toggle() {
