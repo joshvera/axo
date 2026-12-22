@@ -232,6 +232,16 @@ fn set_codex_hooks(path: &Path, axod_executable: &Path, enabled: bool) -> io::Re
         .map(ToOwned::to_owned)
         .collect();
     if enabled {
+        let has_other_notify = lines.iter().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("notify") && trimmed.contains('=')
+        });
+        if has_other_notify {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "~/.codex/config.toml already defines a `notify` command; Codex tabs are still auto-discovered via Rex",
+            ));
+        }
         let escaped = axod_executable
             .to_string_lossy()
             .replace('\\', "\\\\")

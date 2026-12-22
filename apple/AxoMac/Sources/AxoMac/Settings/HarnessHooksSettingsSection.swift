@@ -155,6 +155,19 @@ enum HarnessHookInstaller {
         }
       if lines.last == "" { lines.removeLast() }
       if enabled {
+        let hasOtherNotify = lines.contains {
+          $0.trimmingCharacters(in: .whitespaces).hasPrefix("notify")
+            && $0.contains("=")
+        }
+        if hasOtherNotify {
+          throw NSError(
+            domain: "AxoHarnessHooks",
+            code: 1,
+            userInfo: [
+              NSLocalizedDescriptionKey:
+                "~/.codex/config.toml already defines a `notify` command; Codex tabs are still auto-discovered via Rex."
+            ])
+        }
         let escaped = axod.replacingOccurrences(of: "\\", with: "\\\\")
           .replacingOccurrences(of: "\"", with: "\\\"")
         lines.insert("notify = [\"\(escaped)\", \"hook\", \"codex\"]", at: 0)
