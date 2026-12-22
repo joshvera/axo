@@ -101,7 +101,7 @@ pub fn rfc3339_utc(unix_seconds: i64) -> String {
 }
 
 impl PiHeader {
-    fn line(&self) -> String {
+    pub fn line(&self) -> String {
         serde_json::json!({
             "type": "session",
             "version": 3,

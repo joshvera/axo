@@ -6,7 +6,7 @@
 //! - Bridges `axod hook <claude|agy|codex>` events, including blocking `PermissionRequest`
 //!   approvals routed through RFD0029/RFD0060 elicitations.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ use crate::core::Core;
 const APPROVAL_HOOK_TIMEOUT: Duration = Duration::from_secs(280);
 /// Delay between bracketed paste and Enter when delivering a prompt via `rex send`.
 const PASTE_SETTLE: Duration = Duration::from_millis(80);
+/// Maximum queued `followUp` / `steer` prompts held per Model 2 Rex Session while busy.
+const MAX_FOLLOW_UP_QUEUE: usize = 16;
 
 /// Shared Rex runtime state owned by [`Core`].
 #[derive(Default)]
@@ -53,6 +55,8 @@ pub(crate) struct RexRuntime {
     pending_hook_approvals: Mutex<HashMap<SessionId, String>>,
     /// Per-Session `agy` approval & overlapping-confirmation attention state (from `backup/agy-native-terminal`).
     agy_approvals: Mutex<HashMap<SessionId, AgyApprovalState>>,
+    /// Queued `followUp`/`steer` prompts (including OTP supervision wakeups) waiting for `Ready`.
+    follow_up_queues: Mutex<HashMap<SessionId, VecDeque<String>>>,
 }
 
 impl RexRuntime {
@@ -94,6 +98,35 @@ impl RexRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&session_id);
+        self.follow_up_queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
+    }
+
+    pub(crate) fn enqueue_follow_up(&self, session_id: SessionId, text: String) -> bool {
+        let mut queues = self
+            .follow_up_queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let queue = queues.entry(session_id).or_default();
+        if queue.len() >= MAX_FOLLOW_UP_QUEUE {
+            return false;
+        }
+        queue.push_back(text);
+        true
+    }
+
+    pub(crate) fn pop_follow_up(&self, session_id: SessionId) -> Option<String> {
+        let mut queues = self
+            .follow_up_queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = queues.get_mut(&session_id).and_then(VecDeque::pop_front);
+        if queues.get(&session_id).is_some_and(VecDeque::is_empty) {
+            queues.remove(&session_id);
+        }
+        next
     }
 
     fn session_label(&self, rex_session_id: &str) -> Option<String> {
@@ -209,11 +242,15 @@ pub(crate) async fn reconcile(core: &Arc<Core>, client: &RexClient) -> io::Resul
             if let Some(wid) = window_id {
                 core.rex.remember_window(wid, stored.id);
             }
-            if let Ok(proc_info) = client.block_process(&block_id).await
-                && let Some(pid) = proc_info.child_pid
-                && let Some(identity) = ProcessIdentity::of(pid)
-            {
-                core.rex_blocks.register(identity, block_id.clone(), stored.id);
+            if let Ok(proc_info) = client.block_process(&block_id).await {
+                if let Some(pid) = proc_info.child_pid
+                    && let Some(identity) = ProcessIdentity::of(pid)
+                {
+                    core.rex_blocks.register(identity, block_id.clone(), stored.id);
+                }
+                if proc_info.exited && proc_info.exit_code.is_some_and(|code| code != 0) {
+                    core.publish_rex_status(stored.id, SessionStatus::Unavailable);
+                }
             }
             let attachment = RexAttachment {
                 block_id: Some(block_id),
@@ -225,6 +262,8 @@ pub(crate) async fn reconcile(core: &Arc<Core>, client: &RexClient) -> io::Resul
                 .store
                 .call(move |db| axo_store::set_session_rex_attachment(db, stored.id, &attachment))
                 .await;
+            ensure_session_transcript_file(core, stored.id).await;
+            mirror_session_transcript_async(Arc::clone(core), stored.id, row.agent, None);
         } else {
             core.rex_blocks.unregister_block(&block_id);
             let _ = crate::sessions::close(core, stored.id).await;
@@ -316,7 +355,9 @@ pub(crate) async fn reconcile(core: &Arc<Core>, client: &RexClient) -> io::Resul
         if let Some(wid) = &window_id {
             core.rex.remember_window(wid, session_id);
         }
+        ensure_session_transcript_file(core, session_id).await;
         core.publish_adopted_session(session_id).await;
+        mirror_session_transcript_async(Arc::clone(core), session_id, agent, None);
         log::info!(
             "event=rex.block_discovered session_id={session_id} block_id={block_id} agent={agent}"
         );
@@ -807,7 +848,9 @@ pub(crate) async fn adopt_rex_block(
     if let Some(wid) = &location.window_id {
         core.rex.remember_window(wid, session_id);
     }
+    ensure_session_transcript_file(core, session_id).await;
     core.publish_adopted_session(session_id).await;
+    mirror_session_transcript_async(Arc::clone(core), session_id, agent, None);
     let session = core
         .catalog
         .record(session_id)
@@ -862,11 +905,6 @@ pub(crate) async fn handle_hook_event(
             let default_name = axo_protocol::folder_name(&cwd).unwrap_or_else(|| "Session".into());
             let conv_owned = conv.to_owned();
             let cwd_owned = cwd.clone();
-            let transcript = req
-                .payload
-                .get("transcript_path")
-                .and_then(Value::as_str)
-                .map(PathBuf::from);
             let (id, _created) = core
                 .store
                 .call(move |db| {
@@ -878,7 +916,7 @@ pub(crate) async fn handle_hook_event(
                             folder: &cwd_owned,
                             name: &default_name,
                             manual_name: None,
-                            transcript: transcript.as_deref(),
+                            transcript: None,
                             attachment: &attachment,
                         },
                     )
@@ -896,6 +934,7 @@ pub(crate) async fn handle_hook_event(
             if let Some(wid) = &location.window_id {
                 core.rex.remember_window(wid, id);
             }
+            ensure_session_transcript_file(core, id).await;
             core.publish_adopted_session(id).await;
             Some(id)
         } else {
@@ -921,14 +960,12 @@ pub(crate) async fn handle_hook_event(
         }
         Some("PostToolUse" | "PostToolUseFailure" | "PostInvocation") => {
             dismiss_pending_hook_approval(core, session_id);
-            if let Some(path) = req
+            let native_hint = req
                 .payload
                 .get("transcript_path")
                 .and_then(Value::as_str)
-                .map(PathBuf::from)
-            {
-                mirror_native_transcript_async(Arc::clone(core), session_id, agent, path);
-            }
+                .map(PathBuf::from);
+            mirror_session_transcript_async(Arc::clone(core), session_id, agent, native_hint);
             if agent == AgentKind::Agy {
                 if let Some(state) = core
                     .rex
@@ -1006,15 +1043,14 @@ pub(crate) async fn handle_hook_event(
         }
         Some("Stop" | "StopFailure" | "agent-turn-complete") => {
             dismiss_pending_hook_approval(core, session_id);
-            if let Some(path) = req
+            let native_hint = req
                 .payload
                 .get("transcript_path")
                 .and_then(Value::as_str)
-                .map(PathBuf::from)
-            {
-                mirror_native_transcript_async(Arc::clone(core), session_id, agent, path);
-            }
+                .map(PathBuf::from);
+            mirror_session_transcript_async(Arc::clone(core), session_id, agent, native_hint);
             core.publish_rex_status(session_id, SessionStatus::Ready);
+            flush_next_follow_up(Arc::clone(core), session_id);
         }
         Some("Notification") => {
             core.publish_rex_status(session_id, SessionStatus::NeedsAttention);
@@ -1083,15 +1119,87 @@ fn dismiss_pending_hook_approval(core: &Arc<Core>, session_id: SessionId) {
     }
 }
 
-/// Converts a Rex-hosted harness's native transcript (e.g. Claude Code JSONL, Codex rollout)
-/// through ATXF into the Session's Pi mirror file so the cloud relay uploads it to Web/iOS.
-fn mirror_native_transcript_async(
+/// Ensures a Model 2 Rex Session has a Pi3 mirror transcript path recorded in SQLite and on
+/// disk so `relay_host.rs` advertises `has_agent: true` and uploads transcripts for Web/iOS
+/// chat and OTP supervision `completed` signals.
+async fn ensure_session_transcript_file(core: &Arc<Core>, session_id: SessionId) {
+    let Ok(row) = core
+        .store
+        .call(move |db| axo_store::open_session_row(db, session_id))
+        .await
+    else {
+        return;
+    };
+    let mirror_path = row
+        .pi_session_file
+        .clone()
+        .unwrap_or_else(|| core.pi_directories.transcripts.join(format!("{session_id}.jsonl")));
+    if !mirror_path.exists() {
+        let header = axo_agent::transcript::PiHeader {
+            session_id: session_id.to_string(),
+            timestamp: axo_agent::transcript::rfc3339_utc(row.created_at),
+            cwd: row.folder.to_string_lossy().into_owned(),
+        };
+        let target = mirror_path.clone();
+        let _ = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if !target.exists() {
+                let mut content = header.line();
+                content.push('\n');
+                std::fs::write(&target, content)?;
+            }
+            Ok(())
+        })
+        .await;
+    }
+    if row.pi_session_file.is_none() {
+        let path_for_db = mirror_path.clone();
+        if let Ok(true) = core
+            .store
+            .call(move |db| axo_store::set_session_pi_file(db, session_id, &path_for_db))
+            .await
+        {
+            core.publish_adopted_session(session_id).await;
+        }
+    }
+}
+
+/// Delivers the next queued `followUp` / `steer` prompt (such as an OTP supervision wakeup)
+/// once a Model 2 Rex Session transitions to `Ready`.
+fn flush_next_follow_up(core: Arc<Core>, session_id: SessionId) {
+    let Some(next) = core.rex.pop_follow_up(session_id) else {
+        return;
+    };
+    tokio::spawn(async move {
+        match send_prompt_to_rex_block(&core, session_id, &next).await {
+            Ok(()) => {
+                core.publish_rex_status(session_id, SessionStatus::Working);
+                log::info!("event=rex.follow_up_flushed session_id={session_id}");
+            }
+            Err(error) => {
+                log::warn!(
+                    "event=rex.follow_up_flush_failed session_id={session_id} reason={error}"
+                );
+            }
+        }
+    });
+}
+
+/// Converts a Rex-hosted harness's native transcript (Claude Code JSONL, Codex rollout, or
+/// `agy` transcript) into the Session's Pi3 mirror file so the cloud relay uploads it to
+/// Web/iOS and OTP supervision detects `completed` turns.
+fn mirror_session_transcript_async(
     core: Arc<Core>,
     session_id: SessionId,
     agent: AgentKind,
-    native_path: PathBuf,
+    native_path_hint: Option<PathBuf>,
 ) {
-    if !matches!(agent, AgentKind::ClaudeCode | AgentKind::Codex) {
+    if !matches!(
+        agent,
+        AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::Agy
+    ) {
         return;
     }
     tokio::spawn(async move {
@@ -1102,31 +1210,167 @@ fn mirror_native_transcript_async(
         else {
             return;
         };
-        let mirror_path = core
-            .pi_directories
-            .transcripts
-            .join(format!("{session_id}.jsonl"));
+        let mirror_path = row
+            .pi_session_file
+            .clone()
+            .unwrap_or_else(|| core.pi_directories.transcripts.join(format!("{session_id}.jsonl")));
         let header = axo_agent::transcript::PiHeader {
             session_id: session_id.to_string(),
             timestamp: axo_agent::transcript::rfc3339_utc(row.created_at),
             cwd: row.folder.to_string_lossy().into_owned(),
         };
+        let home = core.home.clone();
+        let conv = row.agent_conversation.clone();
+        let folder = row.folder.clone();
+        let created_at = row.created_at;
         let target = mirror_path.clone();
         let converted = tokio::task::spawn_blocking(move || -> io::Result<bool> {
-            let native = std::fs::read_to_string(&native_path)?;
-            let lines = axo_agent::transcript::pi_lines(agent, &native, &header)?;
+            let lines = match agent {
+                AgentKind::Agy => {
+                    let Some(conv_id) = conv.as_deref() else {
+                        return Ok(false);
+                    };
+                    match axo_agent::agy::transcript::pi_lines_for_conversation(
+                        &home, conv_id, &header, created_at,
+                    )? {
+                        Some(lines) => lines,
+                        None => return Ok(false),
+                    }
+                }
+                AgentKind::ClaudeCode => {
+                    let path = native_path_hint.or_else(|| {
+                        conv.as_deref()
+                            .and_then(|c| discover_claude_transcript(&home, c))
+                    });
+                    let Some(native_path) = path else {
+                        return Ok(false);
+                    };
+                    let native = std::fs::read_to_string(&native_path)?;
+                    axo_agent::transcript::pi_lines(AgentKind::ClaudeCode, &native, &header)?
+                }
+                AgentKind::Codex => {
+                    let path = native_path_hint.or_else(|| {
+                        discover_codex_rollout(&home, conv.as_deref(), &folder)
+                    });
+                    let Some(native_path) = path else {
+                        return Ok(false);
+                    };
+                    let native = std::fs::read_to_string(&native_path)?;
+                    axo_agent::transcript::pi_lines(AgentKind::Codex, &native, &header)?
+                }
+                AgentKind::Pi | AgentKind::OpenCode => return Ok(false),
+            };
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             axo_agent::transcript::write_if_changed(&target, &lines)
         })
         .await;
         if let Ok(Ok(true)) = converted {
+            let now = axo_store::unix_timestamp();
             let _ = core
                 .store
-                .call(move |db| {
-                    axo_store::record_session_message(db, session_id, axo_store::unix_timestamp())
-                })
+                .call(move |db| axo_store::record_session_message(db, session_id, now))
                 .await;
+            core.publish_adopted_session(session_id).await;
         }
     });
+}
+
+fn discover_claude_transcript(home: &Path, conversation: &str) -> Option<PathBuf> {
+    if conversation.starts_with("rex:") || conversation.contains('/') || conversation.contains('\\') {
+        return None;
+    }
+    let projects = axo_agent::claude::config_directory(home).join("projects");
+    let filename = format!("{conversation}.jsonl");
+    let entries = std::fs::read_dir(projects).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn discover_codex_rollout(
+    home: &Path,
+    conversation: Option<&str>,
+    folder: &Path,
+) -> Option<PathBuf> {
+    let sessions_dir = home.join(".codex").join("sessions");
+    if !sessions_dir.is_dir() {
+        return None;
+    }
+    let thread_id = conversation.filter(|c| !c.starts_with("rex:") && !c.is_empty());
+    let canon_folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+
+    // Collect recent rollout-*.jsonl files across ~/.codex/sessions/YYYY/MM/DD, newest mtime first.
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let years = std::fs::read_dir(&sessions_dir).ok()?;
+    for year in years.flatten() {
+        let Ok(months) = std::fs::read_dir(year.path()) else {
+            continue;
+        };
+        for month in months.flatten() {
+            let Ok(days) = std::fs::read_dir(month.path()) else {
+                continue;
+            };
+            for day in days.flatten() {
+                let Ok(files) = std::fs::read_dir(day.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let path = file.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !name.starts_with("rollout-") || !name.ends_with(".jsonl") {
+                        continue;
+                    }
+                    if let Some(tid) = thread_id
+                        && name.contains(tid)
+                    {
+                        return Some(path);
+                    }
+                    if let Ok(meta) = file.metadata()
+                        && let Ok(mtime) = meta.modified()
+                    {
+                        candidates.push((mtime, path));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in candidates.into_iter().take(64) {
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut reader = io::BufReader::new(file);
+        let mut first_line = String::new();
+        if io::BufRead::read_line(&mut reader, &mut first_line).is_err() {
+            continue;
+        }
+        let Ok(meta) = serde_json::from_str::<Value>(&first_line) else {
+            continue;
+        };
+        if meta.get("type").and_then(Value::as_str) != Some("session_meta") {
+            continue;
+        }
+        if let Some(tid) = thread_id
+            && meta["payload"]["id"].as_str() == Some(tid)
+        {
+            return Some(path);
+        }
+        if thread_id.is_none()
+            && let Some(cwd) = meta["payload"]["cwd"].as_str()
+        {
+            let rollout_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+            if rollout_cwd == canon_folder {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn extract_conversation_id(agent: AgentKind, payload: &Value) -> Option<String> {
@@ -1369,5 +1613,91 @@ esac
         assert!(!fixture.core.catalog.contains(sid2));
         let calls = std::fs::read_to_string(&log_file).unwrap();
         assert!(calls.contains("block close -s session:work block:live"));
+    }
+
+    #[tokio::test]
+    async fn supervision_follow_up_queues_while_working_and_flushes_on_stop_with_pi_mirror() {
+        let fixture = Fixture::new().await;
+        let log_file = fixture.directory.join("rex-supervision.log");
+        let client = write_fake_rex(&fixture.directory, &log_file, std::process::id());
+        fixture.core.rex.set_client_for_test(client);
+
+        // Adopt a Claude session in Rex and mark it Working.
+        let adopted = handle_hook_event(
+            &fixture.core,
+            &Peer::Relay,
+            HookEvent {
+                harness: "claude".into(),
+                rex_block_id: Some("block:live".into()),
+                session_id: None,
+                payload: json!({
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "claude-sup-1",
+                    "cwd": fixture.directory.to_string_lossy(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let sid = adopted.session_id.expect("session adopted");
+        let rec = fixture.core.catalog.record(sid).expect("in catalog");
+        // Model 2 sessions must advertise pi_session_file so relay_host sets has_agent=true.
+        assert!(rec.pi_session_file.is_some());
+        assert!(rec.has_agent());
+        assert!(rec.pi_session_file.as_ref().unwrap().is_file());
+        assert_eq!(rec.status, SessionStatus::Working);
+
+        // Send a supervision followUp while Working -> queued, NOT pasted yet.
+        let accepted = crate::sessions::prompt(
+            &fixture.core,
+            crate::session::prompts::Outgoing {
+                session_id: sid,
+                text: rpc::PromptText::parse("[Supervision: completed] worker finished".into())
+                    .unwrap(),
+                delivery: rpc::PromptDelivery::FollowUp,
+                origin: crate::session::prompts::Origin::Person,
+            },
+            None,
+            Vec::new(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(accepted.accepted);
+        assert!(accepted.queued);
+        let calls_before = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(!calls_before.contains("[Supervision: completed]"));
+
+        // Stop hook arrives -> status transitions Ready, queued supervision wakeup flushes via rex send.
+        handle_hook_event(
+            &fixture.core,
+            &Peer::Relay,
+            HookEvent {
+                harness: "claude".into(),
+                rex_block_id: Some("block:live".into()),
+                session_id: Some(sid),
+                payload: json!({
+                    "hook_event_name": "Stop",
+                    "session_id": "claude-sup-1",
+                    "cwd": fixture.directory.to_string_lossy(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Wait briefly for the spawned followUp flush task to execute `rex send`.
+        let mut flushed = false;
+        for _ in 0..30 {
+            let calls_after = std::fs::read_to_string(&log_file).unwrap_or_default();
+            if calls_after.contains("[Supervision: completed] worker finished")
+                && calls_after.contains("send-key")
+            {
+                flushed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(flushed, "queued followUp should flush to Rex block on Stop");
     }
 }

@@ -57,6 +57,94 @@ pub fn settle(
     turn.finish(end)
 }
 
+/// Reads an `agy` conversation transcript using the symlink-safe `openat`/`O_NOFOLLOW` path and
+/// renders all completed user and assistant text turns as Pi3 JSONL lines under `header` so the
+/// cloud relay and OTP supervision signals can read `agy` threads natively.
+pub fn pi_lines_for_conversation(
+    home: &Path,
+    conversation: &str,
+    header: &crate::transcript::PiHeader,
+    created_at_secs: i64,
+) -> io::Result<Option<String>> {
+    if !axo_protocol::is_uuid(conversation) {
+        return Ok(None);
+    }
+    let path = location(home, conversation);
+    let opened = open_transcript(home, &path, conversation).or_else(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            open_transcript(home, &path.with_file_name("transcript.jsonl"), conversation)
+        } else {
+            Err(err)
+        }
+    });
+    let file = match opened {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut lines = header.line();
+    lines.push('\n');
+    let mut parent: Option<String> = None;
+    let mut count = 0usize;
+    let base_ms = created_at_secs.saturating_mul(1000);
+    scan(file, |step| {
+        if step.status != "DONE" {
+            return Ok(());
+        }
+        let (role, text, stop_reason) = match step.kind.as_str() {
+            "USER_INPUT" if step.source.as_deref() == Some("USER_EXPLICIT") => {
+                let raw = step.content.unwrap_or_default();
+                let cleaned = raw
+                    .strip_prefix("<USER_REQUEST>\n")
+                    .and_then(|s| s.split("\n</USER_REQUEST>").next())
+                    .unwrap_or(&raw)
+                    .trim()
+                    .to_owned();
+                if cleaned.is_empty() {
+                    return Ok(());
+                }
+                ("user", cleaned, None)
+            }
+            "PLANNER_RESPONSE" if step.source.as_deref() == Some("MODEL") => {
+                if !step.tool_calls.is_empty() {
+                    return Ok(());
+                }
+                let text = step.content.unwrap_or_default().trim().to_owned();
+                if text.is_empty() {
+                    return Ok(());
+                }
+                ("assistant", text, Some("stop"))
+            }
+            _ => return Ok(()),
+        };
+        let id = format!("agy:{}", step.step_index);
+        let mut msg = serde_json::json!({
+            "role": role,
+            "content": [{ "type": "text", "text": text }],
+            "timestamp": base_ms.saturating_add((step.step_index as i64).saturating_mul(1000)),
+        });
+        if let Some(reason) = stop_reason {
+            msg["stopReason"] = serde_json::Value::String(reason.into());
+        }
+        let record = serde_json::json!({
+            "type": "message",
+            "id": id,
+            "parentId": parent,
+            "timestamp": header.timestamp,
+            "message": msg,
+        });
+        lines.push_str(&record.to_string());
+        lines.push('\n');
+        parent = Some(id);
+        count += 1;
+        Ok(())
+    })?;
+    if count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(lines))
+}
+
 fn home() -> io::Result<std::path::PathBuf> {
     std::env::home_dir().ok_or_else(|| io::Error::other("missing home directory"))
 }

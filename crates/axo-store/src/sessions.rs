@@ -192,6 +192,22 @@ pub fn describe_session(
     Ok(changed > 0)
 }
 
+/// Sets `pi_session_file` on an open Session when it is not yet recorded (Model 2 Rex mirror).
+pub fn set_session_pi_file(
+    database: &Connection,
+    id: SessionId,
+    path: &Path,
+) -> io::Result<bool> {
+    let changed = database
+        .execute(
+            "UPDATE sessions SET pi_session_file = COALESCE(pi_session_file, ?1) \
+             WHERE id = ?2 AND state = 'open' AND pi_session_file IS NULL",
+            params![path.to_string_lossy(), id.to_string()],
+        )
+        .map_err(io::Error::other)?;
+    Ok(changed == 1)
+}
+
 /// Records which Pi session an open Session's transcript belongs to.
 pub fn bind_pi_session_id(
     database: &Connection,
@@ -644,7 +660,7 @@ pub fn upsert_adopted_session(
     adopted: &AdoptedSession<'_>,
 ) -> io::Result<(SessionId, bool)> {
     let transaction = database.transaction().map_err(io::Error::other)?;
-    let existing: Option<SessionId> = transaction
+    let existing_by_conv: Option<SessionId> = transaction
         .query_row(
             "SELECT id FROM sessions
              WHERE agent = ?1 AND agent_conversation = ?2 AND state = 'open'",
@@ -653,6 +669,25 @@ pub fn upsert_adopted_session(
         )
         .optional()
         .map_err(io::Error::other)?;
+
+    // If a live Rex block was auto-discovered before its first hook fired (synthetic
+    // `rex:<block_id>` conversation), upgrade that Session in place instead of duplicating it.
+    let existing = match existing_by_conv {
+        Some(id) => Some(id),
+        None => match adopted.attachment.block_id.as_deref() {
+            Some(block_id) if !adopted.conversation.starts_with("rex:") => transaction
+                .query_row(
+                    "SELECT id FROM sessions
+                     WHERE agent = ?1 AND rex_block_id = ?2 AND state = 'open'
+                       AND agent_conversation LIKE 'rex:%'",
+                    params![adopted.agent.as_str(), block_id],
+                    |row| stored_session_id(row.get::<_, String>(0)?),
+                )
+                .optional()
+                .map_err(io::Error::other)?,
+            _ => None,
+        },
+    };
 
     let (session_id, created) = if let Some(id) = existing {
         if let Some(block_id) = adopted.attachment.block_id.as_deref() {
@@ -667,13 +702,15 @@ pub fn upsert_adopted_session(
         transaction
             .execute(
                 "UPDATE sessions
-                 SET rex_block_id = ?1,
-                     rex_session_id = COALESCE(?2, rex_session_id),
-                     rex_session_label = COALESCE(?3, rex_session_label),
-                     rex_window_id = ?4,
-                     pi_session_file = COALESCE(?5, pi_session_file)
-                 WHERE id = ?6 AND state = 'open'",
+                 SET agent_conversation = ?1,
+                     rex_block_id = ?2,
+                     rex_session_id = COALESCE(?3, rex_session_id),
+                     rex_session_label = COALESCE(?4, rex_session_label),
+                     rex_window_id = ?5,
+                     pi_session_file = COALESCE(?6, pi_session_file)
+                 WHERE id = ?7 AND state = 'open'",
                 params![
+                    adopted.conversation,
                     adopted.attachment.block_id.as_deref(),
                     adopted.attachment.session_id.as_deref(),
                     adopted.attachment.session_label.as_deref(),

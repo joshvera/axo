@@ -344,8 +344,7 @@ pub(crate) async fn create_in(
         let default_name = axo_protocol::folder_name(&folder).unwrap_or_else(|| "Session".into());
         let folder_for_db = folder.clone();
         let manual = name.as_ref().map(|n| n.as_str().to_owned());
-        let transcript_for_db = (agent == axo_agent::AgentKind::Pi || has_history)
-            .then(|| transcript.clone());
+        let transcript_for_db = Some(transcript.clone());
         let (adopted_id, _) = core
             .store
             .call(move |database| {
@@ -994,19 +993,57 @@ pub(crate) async fn prompt(
     if core.registry.get(target).is_none()
         && let Some(record) = core.catalog.record(target)
     {
-        if record.status == axo_protocol::SessionStatus::Working
-            && delivery == PromptDelivery::Turn
-        {
-            return Err(refused(PromptError::Busy));
-        }
+        let label = match from {
+            Origin::Person => None,
+            Origin::Session(id) => {
+                let sender = core
+                    .catalog
+                    .record(id)
+                    .ok_or(PromptError::Invalid("the sending Session is not open"))
+                    .map_err(refused)?;
+                let name = sender.manual_name.unwrap_or(sender.name);
+                Some(format!("[From Axo Session {id} {name:?}]"))
+            }
+            Origin::LocalProgram => Some("[From a local program]".to_owned()),
+        };
+        let delivered_text = match label {
+            Some(label) => format!("{label}\n\n{}", text.as_str()),
+            None => text.into_string(),
+        };
         let admitted = lock(&core.provenance)
             .admit_from(from, target, Instant::now())
             .map_err(refused)?;
-        let sent = crate::rex::send_prompt_to_rex_block(core, target, text.as_str()).await;
-        if let Err(error) = sent {
+        let refund_if_needed = |admitted| {
             if let Some(admitted) = admitted {
                 lock(&core.provenance).refund(admitted);
             }
+        };
+        if record.status == axo_protocol::SessionStatus::Working {
+            match delivery {
+                PromptDelivery::Turn => {
+                    refund_if_needed(admitted);
+                    return Err(refused(PromptError::Busy));
+                }
+                PromptDelivery::FollowUp | PromptDelivery::Steer => {
+                    if !core.rex.enqueue_follow_up(target, delivered_text) {
+                        refund_if_needed(admitted);
+                        return Err(refused(PromptError::Busy));
+                    }
+                    prompts::log_prompt(target, from, delivery, "queued");
+                    return Ok(PromptAccepted {
+                        accepted: true,
+                        queued: true,
+                    });
+                }
+                PromptDelivery::Interrupt => {
+                    let _ = crate::rex::stop_rex_block_turn(core, target).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+        let sent = crate::rex::send_prompt_to_rex_block(core, target, &delivered_text).await;
+        if let Err(error) = sent {
+            refund_if_needed(admitted);
             return Err(refused(PromptError::Unavailable(error.to_string())));
         }
         core.publish_rex_status(target, axo_protocol::SessionStatus::Working);

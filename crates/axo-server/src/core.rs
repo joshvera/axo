@@ -250,6 +250,9 @@ impl Core {
             record.rex_session_id = row.rex_session_id.clone();
             record.rex_session_label = row.rex_session_label.clone();
             record.rex_window_id = row.rex_window_id.clone();
+            if row.last_message_at > record.last_message_at {
+                record.last_message_at = row.last_message_at;
+            }
             if record.pi_session_file.is_none() {
                 record.pi_session_file = row.pi_session_file.clone();
             }

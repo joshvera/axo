@@ -63,6 +63,7 @@ pub struct RexBlockProcess {
     pub foreground_name: Option<String>,
     pub foreground_cwd: Option<PathBuf>,
     pub exited: bool,
+    pub exit_code: Option<i32>,
 }
 
 /// Result of launching a new Rex window/session.
@@ -411,6 +412,13 @@ impl RexClient {
         let parsed: Response = serde_json::from_slice(&stdout).map_err(io::Error::other)?;
         let child = parsed.child;
         let fg = parsed.foreground;
+        let exit_code = parsed.last_exit.as_ref().and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.get("code").and_then(serde_json::Value::as_i64))
+                .or_else(|| v.get("exit_code").and_then(serde_json::Value::as_i64))
+                .or_else(|| v.get("status").and_then(serde_json::Value::as_i64))
+                .and_then(|n| i32::try_from(n).ok())
+        });
         Ok(RexBlockProcess {
             child_pid: child.as_ref().and_then(|c| c.pid),
             child_name: child.as_ref().and_then(|c| c.name.clone()),
@@ -419,6 +427,7 @@ impl RexClient {
             foreground_name: fg.as_ref().and_then(|f| f.name.clone()),
             foreground_cwd: fg.and_then(|f| f.cwd),
             exited: parsed.last_exit.is_some(),
+            exit_code,
         })
     }
 
