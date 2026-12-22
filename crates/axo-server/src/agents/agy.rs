@@ -55,7 +55,7 @@ if "--no-server" in sys.argv:
         assert config[event_name][0]["command"].endswith("agy-hook "+event_name)
     assert config["PreToolUse"][0]["hooks"][0]["command"].endswith("agy-hook PreToolUse")
     assert not Path(".agents/hooks.json").exists()
-    path=Path.home()/".gemini/antigravity-cli/brain"/conversation/".system_generated/logs/transcript.jsonl"
+    path=Path.home()/".gemini/antigravity-cli/brain"/conversation/".system_generated/logs/transcript_full.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     def event(**data):
         with socket.socket(socket.AF_UNIX) as s:
@@ -75,6 +75,9 @@ if "--no-server" in sys.argv:
         with path.open("a") as file:
             print(json.dumps(dict(step_index=idx,source=source,type=kind,content=text,
                 status="DONE",model=arg("--model"))),file=file)
+        # Keep a stale display transcript beside the full log across restart.
+        if idx == 0:
+            path.with_name("transcript.jsonl").write_bytes(path.read_bytes())
     import signal
     def graceful(signum, frame):
         if Path("hold-exit").exists():
@@ -100,7 +103,8 @@ if "--no-server" in sys.argv:
         if not chunk:sys.exit()
         buf+=chunk
         if not buf.endswith(b"\r"):continue
-        name=buf.removeprefix(b"\x1b[200~").removesuffix(b"\x1b[201~\r").decode()
+        # Enter submits both typed text and a bracketed paste.
+        name=buf[:-1].removeprefix(b"\x1b[200~").removesuffix(b"\x1b[201~").decode()
         buf=b""
         log(name)
         status("working")
@@ -109,7 +113,10 @@ if "--no-server" in sys.argv:
             decision=event(hookEventName="PreInvocation",**dict(data,conversationId="another"))
             log("blocked" if decision.get("terminationBehavior")=="terminate" else "ran on another conversation")
             sys.exit()
-        step("USER_EXPLICIT","USER_INPUT","<USER_REQUEST>\n"+name+"\n</USER_REQUEST>")
+        metadata="\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T20:37:46-06:00.\n</ADDITIONAL_METADATA>"
+        if not path.exists():
+            metadata+="\n<USER_SETTINGS_CHANGE>\nModel selected.\n</USER_SETTINGS_CHANGE>"
+        step("USER_EXPLICIT","USER_INPUT","<USER_REQUEST>\n"+name+"\n</USER_REQUEST>"+metadata)
         response=event(hookEventName="PreInvocation",**data)
         if name=="first":
             assert "Current Axo role: None" in response["injectSteps"][0]["systemMessage"]["systemMessage"]

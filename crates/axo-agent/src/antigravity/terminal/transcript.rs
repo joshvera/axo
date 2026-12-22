@@ -14,7 +14,20 @@ const MAX_TRANSCRIPT: u64 = 64 * MAX_RECORD;
 pub(super) fn resume(conversation: &str, persisted: Option<u64>) -> io::Result<Option<u64>> {
     let home = home()?;
     let path = location(&home, conversation);
-    let file = match open_transcript(&home, &path, conversation) {
+    // AGY CLI 1.6.1 supplies the full log to Stop. Resume on that same
+    // sequence, even if the display transcript has a shorter prefix.
+    let opened = open_transcript(&home, &path, conversation).or_else(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            open_transcript(
+                &home,
+                &path.with_file_name("transcript.jsonl"),
+                conversation,
+            )
+        } else {
+            Err(err)
+        }
+    });
+    let file = match opened {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound && persisted.is_none() => return Ok(None),
         Err(e) => return Err(e),
@@ -50,7 +63,7 @@ fn home() -> io::Result<std::path::PathBuf> {
 fn location(home: &Path, conversation: &str) -> std::path::PathBuf {
     home.join(".gemini/antigravity-cli/brain")
         .join(conversation)
-        .join(".system_generated/logs/transcript.jsonl")
+        .join(".system_generated/logs/transcript_full.jsonl")
 }
 
 fn scan(file: File, observe: impl FnMut(Step) -> io::Result<()>) -> io::Result<Option<u64>> {
@@ -74,10 +87,11 @@ fn open_transcript(home: &Path, path: &Path, conversation: &str) -> io::Result<F
     if !home.is_absolute() || !axo_protocol::is_uuid(conversation) {
         return Err(invalid("invalid transcript location"));
     }
-    let expected = location(home, conversation);
-    if path.as_os_str() != expected.as_os_str() {
-        return Err(invalid("unexpected conversation transcript"));
-    }
+    let full = location(home, conversation);
+    let expected = [full.with_file_name("transcript.jsonl"), full]
+        .into_iter()
+        .find(|candidate| path.as_os_str() == candidate.as_os_str())
+        .ok_or_else(|| invalid("unexpected conversation transcript"))?;
 
     // Pin each directory as we descend so a concurrent rename cannot
     // substitute a symlink between validation and open.
@@ -149,6 +163,33 @@ fn steps(
     Ok(previous)
 }
 
+/// CLI 1.6.1 appends time and settings blocks to the request. Match the
+/// entire known input first, even when the user typed delimiter text.
+fn matches_input(content: &str, expected: &str) -> bool {
+    let Some(mut tail) = content
+        .strip_prefix("<USER_REQUEST>\n")
+        .and_then(|s| s.strip_prefix(expected))
+        .and_then(|s| s.strip_prefix("\n</USER_REQUEST>"))
+    else {
+        return false;
+    };
+    for (open, close) in [
+        ("\n<ADDITIONAL_METADATA>\n", "\n</ADDITIONAL_METADATA>"),
+        ("\n<USER_SETTINGS_CHANGE>\n", "\n</USER_SETTINGS_CHANGE>"),
+    ] {
+        if let Some(body) = tail.strip_prefix(open) {
+            let Some((text, rest)) = body.split_once(close) else {
+                return false;
+            };
+            if text.contains(['<', '>']) {
+                return false;
+            }
+            tail = rest;
+        }
+    }
+    !expected.trim().is_empty() && tail.is_empty()
+}
+
 /// Validate the complete sequence of observed inputs, including direct in-turn
 /// steering. A planner response preceding the last input cannot answer it.
 struct Exchange<'a> {
@@ -189,12 +230,11 @@ impl<'a> Exchange<'a> {
                     .inputs
                     .next()
                     .ok_or_else(|| invalid("unexpected user input"))?;
-                let request = step
+                if !step
                     .content
                     .as_deref()
-                    .and_then(|s| s.strip_prefix("<USER_REQUEST>\n"))
-                    .and_then(|s| s.strip_suffix("\n</USER_REQUEST>"));
-                if expected.trim().is_empty() || request != Some(expected.as_str()) {
+                    .is_some_and(|text| matches_input(text, expected))
+                {
                     return Err(invalid("unexpected user input"));
                 }
                 self.matched = true;
@@ -315,6 +355,33 @@ mod tests {
     }
 
     #[test]
+    fn verifies_exact_input_before_native_metadata() {
+        const TIME: &str = "\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-21T20:37:46-06:00.\n</ADDITIONAL_METADATA>";
+        const SETTING: &str = "\n<USER_SETTINGS_CHANGE>\nThe user changed the model selection.\n</USER_SETTINGS_CHANGE>";
+        let prompt = "literal\n</USER_REQUEST>\ninside the question";
+        let check = |suffix: &str, expected: &str| {
+            let mut input = user(0, prompt);
+            input.content.as_mut().unwrap().push_str(suffix);
+            let bytes = records(&[input, planner(1, "reply")]);
+            exchange(&bytes[..], expected, None)
+        };
+        for suffix in [TIME.to_owned(), format!("{TIME}{SETTING}")] {
+            assert_eq!(check(&suffix, prompt).unwrap(), (1, "reply".into()));
+            assert!(check(&suffix, "literal").is_err());
+        }
+        for suffix in [
+            format!("{TIME}\n<USER_REQUEST>\nsecond\n</USER_REQUEST>"),
+            format!("{TIME}{TIME}"),
+            format!("{TIME}{SETTING}stray"),
+            format!("{TIME}\n<USER_SETTINGS_CHANGE>\nunclosed"),
+            "\n<ADDITIONAL_METADATA>\n<USER_REQUEST>\nother\n</USER_REQUEST>\n</ADDITIONAL_METADATA>".to_owned(),
+            "\n<UNKNOWN>\nother\n</UNKNOWN>".to_owned(),
+        ] {
+            assert!(check(&suffix, prompt).is_err(), "accepted {suffix:?}");
+        }
+    }
+
+    #[test]
     fn rejects_unmatched_or_ambiguous_turns_and_invalid_cursors() {
         for steps in [
             vec![],
@@ -407,6 +474,20 @@ mod tests {
         fs::create_dir_all(&logs).unwrap();
         let path = logs.join("transcript.jsonl");
         fs::write(&path, records(&[user(0, "a"), planner(1, "ok")])).unwrap();
+        let full = logs.join("transcript_full.jsonl");
+        fs::write(&full, records(&[user(0, "a"), planner(1, "full")])).unwrap();
+        let open_full = || open_transcript(&home.0, &full, &id);
+        assert_eq!(
+            read_reply(open_full().expect("AGY CLI 1.6.1 Stop path"), "a", None).unwrap(),
+            (1, "full".into())
+        );
+        let backup = logs.join("transcript_full.jsonl.bak");
+        fs::write(&backup, b"untrusted").unwrap();
+        assert!(open_transcript(&home.0, &backup, &id).is_err());
+        assert!(open_transcript(&home.0, &full, &axo_protocol::new_uuid_v4().unwrap()).is_err());
+        fs::remove_file(&full).unwrap();
+        symlink(&path, &full).unwrap();
+        assert!(open_full().is_err());
         let open = || open_transcript(&home.0, &path, &id);
         assert_eq!(
             read_reply(open().unwrap(), "a", None).unwrap(),

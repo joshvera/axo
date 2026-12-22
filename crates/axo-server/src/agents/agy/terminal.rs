@@ -391,6 +391,82 @@ async fn native_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_terminal_and_remote_chat_share_one_history() {
+    use axo_ipc::Extension;
+    use axo_managed_agents::HistoryItemKind::{Assistant, User};
+    use serde_json::{Value, json};
+    use std::io::Write;
+
+    if !scripted_peer("native_terminal_and_remote_chat_share_one_history") {
+        return;
+    }
+    let (mut f, id) = terminal_fixture().await;
+    f.listen();
+    let record = f.listed(id).unwrap();
+    let shell = crate::test_support::pane(&record, axo_protocol::PaneRole::Pi);
+    let path = record.pi_session_file.unwrap();
+    let history = || crate::agents::history::read_messages(&path, &Default::default());
+    let socket = f.core.attach_socket_path.clone();
+    let pane = tokio::task::spawn_blocking(move || axo_pty::attach::connect(&socket, shell.get()))
+        .await
+        .unwrap()
+        .unwrap();
+    fs::File::from(pane.pty.try_clone().unwrap())
+        .write_all(b"desktop\r")
+        .unwrap();
+    f.until("the terminal reply in Axo history", || {
+        history()
+            .iter()
+            .any(|item| item.text.as_deref() == Some("answer desktop"))
+    })
+    .await;
+
+    let mut handler = jsonrpc_core::IoHandler::new();
+    crate::remote::Remote::new(f.core.clone()).register(&mut handler);
+    let send = async |params: Value| -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "axo.remote.session.prompt", "params": params});
+        let answer = axo_ipc::peer::as_relay(handler.handle_request(&request.to_string())).await;
+        serde_json::from_str(&answer.unwrap()).unwrap()
+    };
+    // The phone and web retry a refused interrupt as a follow-up with the same command ID.
+    let mut params = json!({
+        "target": {"hostId": f.core.host_id, "hostGeneration": f.core.host_generation},
+        "sessionId": id, "commandId": axo_protocol::new_uuid_v4().unwrap(),
+        "text": "mobile", "delivery": "interrupt"
+    });
+    let mut response = send(params.clone()).await;
+    if response["error"]["code"] == -32602 {
+        params.as_object_mut().unwrap().remove("delivery");
+        response = send(params).await;
+    }
+    assert_eq!(response["result"]["accepted"], true, "{response}");
+    drop(pane);
+    f.until("the remote reply in the same history", || {
+        history()
+            .iter()
+            .any(|item| item.text.as_deref() == Some("answer mobile"))
+    })
+    .await;
+    crate::sessions::close(&f.core, id).await.unwrap();
+    let entries = history();
+    let messages: Vec<_> = entries
+        .iter()
+        .filter_map(|it| Some((it.kind, it.text.as_deref()?)))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            (User, "desktop"),
+            (Assistant, "answer desktop"),
+            (User, "mobile"),
+            (Assistant, "answer mobile")
+        ]
+    );
+    let trace = fs::read_to_string(f.directory.join("agy.log")).unwrap();
+    assert_eq!(trace.matches("terminal ").count(), 1, "{trace}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn native_terminal_restart_with_pending_approval_and_follow_up() {
     use crate::test_support::{alive, pid};
     use axo_protocol::PaneRole;

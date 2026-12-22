@@ -57,12 +57,34 @@ abrupt daemon loss during a prompt preserved the conversation. The next
 prompt ran once without replaying the interrupted input. A pending question
 survived repeated idle reports and was withdrawn when its helper exited.
 
-Before switching a coordinator, verify that the installed CLI loads the
-private hooks and emits matching callbacks in a disposable conversation.
-Check keyboard and managed replies, steering, cancellation, a declined
-Axo request, restart and a subsequent turn on the same ID. Confirm the
-model in the provider transcript. Separately verify that a phone can
-resolve a real question and that the final reply survives tool records.
+Rex attaches to the existing pane. Phone and web clients send prompts
+through `axo.remote.session.prompt` and read Axo history. Changing clients
+leaves the same AGY process in charge. A scripted test enters text through
+the attachment, sends the remote request while still attached, detaches
+and checks both exchanges in order. It exercises the clients' fallback
+from a refused interrupt to a follow-up using the same command ID.
+
+### Local validation with AGY CLI 1.6.1
+
+The first live turns exposed two differences from the fixtures. The
+`Stop` hook supplied `transcript_full.jsonl`, and the CLI appended
+metadata after the user request. The reader now checks the exact request
+before accepting those suffixes and prefers the full log on resume.
+Neither missed receipt triggered an automatic resend.
+
+After those fixes, a managed Helium Medium prompt after daemon restart
+and a keyboard prompt through `axo attach` each produced one matching
+reply in Axo and AGY. Separate disposable builds also verified a text
+turn each on Helium Low and Neon High. The opt-in build remains pinned
+to Helium Medium.
+
+A concurrent ACP observer missed terminal turns. A fresh `session/load`
+recovered saved history, but the reported selection could differ from
+the model recorded for the turn. Keep ACP out of live terminal delivery.
+
+Before moving a coordinator, verify live steering and cancellation, a
+tool-using turn through completion, and approval and refusal from a
+phone. The local relay test covers the host API only.
 
 ## ACP adapter
 
