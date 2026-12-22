@@ -227,12 +227,11 @@ pub(crate) async fn reconcile(core: &Arc<Core>, client: &RexClient) -> io::Resul
                 .await;
         } else {
             core.rex_blocks.unregister_block(&block_id);
-            let _ = core
-                .store
-                .call(move |db| axo_store::detach_session_rex_block(db, stored.id))
-                .await;
-            core.publish_rex_attachment_change(stored.id, AttachmentState::Detached, None, None);
-            unbound_sessions.push((stored.id, row.agent, row.folder));
+            let _ = crate::sessions::close(core, stored.id).await;
+            log::info!(
+                "event=rex.missing_block_archived session_id={} block_id={block_id}",
+                stored.id
+            );
         }
     }
 
@@ -322,6 +321,13 @@ pub(crate) async fn reconcile(core: &Arc<Core>, client: &RexClient) -> io::Resul
             "event=rex.block_discovered session_id={session_id} block_id={block_id} agent={agent}"
         );
     }
+
+    // Any remaining unbound Session has no live Rex block: archive it so open Sessions stay
+    // 1:1 with live Rex tabs (its conversation history remains preserved on disk & cloud).
+    for (sid, _, _) in unbound_sessions {
+        let _ = crate::sessions::close(core, sid).await;
+        log::info!("event=rex.unbound_session_archived session_id={sid}");
+    }
     Ok(())
 }
 
@@ -389,17 +395,10 @@ async fn apply_rex_event(core: &Arc<Core>, event: RexServerEvent) {
                 .call(move |db| axo_store::find_open_session_by_rex_block(db, &bid))
                 .await
             {
-                let _ = core
-                    .store
-                    .call(move |db| axo_store::detach_session_rex_block(db, session_id))
-                    .await;
-                core.publish_rex_attachment_change(
-                    session_id,
-                    AttachmentState::Detached,
-                    None,
-                    None,
+                let _ = crate::sessions::close(core, session_id).await;
+                log::info!(
+                    "event=rex.block_closed_archived session_id={session_id} block_id={block_id}"
                 );
-                log::info!("event=rex.block_detached session_id={session_id} block_id={block_id}");
             }
         }
         RexServerEvent::WindowLabelChanged {
@@ -1336,7 +1335,8 @@ esac
             "allow"
         );
 
-        // 3. BlockClosed event detaches Session while preserving rex_session_id.
+        // 3. BlockClosed event archives the Session (Rex is the source of truth for open tabs),
+        // preserving its conversation history on disk.
         apply_rex_event(
             &fixture.core,
             RexServerEvent::BlockClosed {
@@ -1345,34 +1345,29 @@ esac
             },
         )
         .await;
-        let detached = fixture.core.catalog.record(sid).unwrap();
-        assert_eq!(detached.attachment, Some(AttachmentState::Detached));
-        assert_eq!(detached.rex_block_id, None);
-        assert_eq!(detached.rex_session_id.as_deref(), Some("session:work"));
-
-        // 4. Reopening / prompting a Detached Session spawns a resuming Rex block.
-        let fake_claude = fixture.directory.join("claude");
-        std::fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-        unsafe {
-            std::env::set_var("AXO_CLAUDE_CODE_EXECUTABLE", &fake_claude);
-        }
-        let reopened = open_session_in_rex(&fixture.core, sid).await.unwrap();
-        assert!(reopened.spawned);
-        assert_eq!(reopened.rex_block_id, "block:reopened");
-        assert_eq!(
-            fixture.core.catalog.record(sid).unwrap().attachment,
-            Some(AttachmentState::Attached)
-        );
-
-        // 5. Archiving an Attached Session closes its live Rex block.
-        crate::sessions::close(&fixture.core, sid).await.unwrap();
         assert!(!fixture.core.catalog.contains(sid));
+
+        // 4. Re-adopting a new Rex block and archiving from Axo closes the live Rex block.
+        let adopted_again = handle_hook_event(
+            &fixture.core,
+            &Peer::Relay,
+            HookEvent {
+                harness: "claude".into(),
+                rex_block_id: Some("block:live".into()),
+                session_id: None,
+                payload: json!({
+                    "hook_event_name": "SessionStart",
+                    "session_id": "claude-conv-2",
+                    "cwd": fixture.directory.to_string_lossy(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let sid2 = adopted_again.session_id.expect("second session adopted");
+        crate::sessions::close(&fixture.core, sid2).await.unwrap();
+        assert!(!fixture.core.catalog.contains(sid2));
         let calls = std::fs::read_to_string(&log_file).unwrap();
-        assert!(calls.contains("window new -s session:work"));
-        assert!(calls.contains("block close -s session:work block:reopened"));
-        unsafe {
-            std::env::remove_var("AXO_CLAUDE_CODE_EXECUTABLE");
-        }
+        assert!(calls.contains("block close -s session:work block:live"));
     }
 }

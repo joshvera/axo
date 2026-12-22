@@ -127,9 +127,9 @@ Session (durable, in SQLite + cloud)
 |---|---|---|---|
 | Created via Axo (spawns Rex block) | `open` | `attached` | `<new block>` |
 | Auto-adopted via hook/extension in Rex | `open` | `attached` | `$REX_BLOCK` |
-| Rex `block_closed` / harness exits | `open` | `detached` | `NULL` (keep `rex_session_id`/`label`) |
+| Rex `block_closed` / harness exits | `archived` | `detached` | `NULL` (history preserved on disk & cloud; open Sessions stay 1:1 with live Rex tabs) |
 | `axod` restarts; block still live in Rex | `open` | `attached` | unchanged |
-| `axod` restarts; block missing in Rex | `open` | `detached` | `NULL` |
+| `axod` restarts; block missing in Rex | `archived` | `detached` | `NULL` (auto-archived when Rex is reachable; history preserved) |
 | Reopened from Quick Open / Web / iOS | `open` | `attached` | `<new block>` |
 | User or MCP archives Session | `archived` | `detached` | `NULL` (closes the live Rex block via `rex block close` if still attached) |
 
