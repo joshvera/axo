@@ -123,12 +123,27 @@ pub(crate) fn start_event_loop(core: Arc<Core>) {
             match client.spawn_event_stream() {
                 Ok((mut rx, _guard)) => {
                     let mut received_any = false;
-                    while let Some(event) = rx.recv().await {
-                        if core.stopping.load(std::sync::atomic::Ordering::Acquire) {
-                            return;
+                    let mut periodic = tokio::time::interval(Duration::from_secs(10));
+                    periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    // Skip the immediate first tick since we just reconciled above.
+                    periodic.tick().await;
+                    loop {
+                        tokio::select! {
+                            maybe_event = rx.recv() => {
+                                let Some(event) = maybe_event else { break };
+                                if core.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                                    return;
+                                }
+                                received_any = true;
+                                apply_rex_event(&core, event).await;
+                            }
+                            _ = periodic.tick() => {
+                                if core.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                                    return;
+                                }
+                                let _ = reconcile(&core, &client).await;
+                            }
                         }
-                        received_any = true;
-                        apply_rex_event(&core, event).await;
                     }
                     if received_any {
                         backoff_secs = 1;
@@ -418,9 +433,21 @@ async fn apply_rex_event(core: &Arc<Core>, event: RexServerEvent) {
                 let _ = crate::ops::rename(core, session_id, name.as_str().to_owned()).await;
             }
         }
-        RexServerEvent::WindowCreated { .. }
-        | RexServerEvent::WindowClosed { .. }
-        | RexServerEvent::BlockCreated { .. } => {}
+        RexServerEvent::BlockCreated { .. } => {
+            let core_probe = Arc::clone(core);
+            tokio::spawn(async move {
+                for delay_ms in [600_u64, 2_500_u64] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if core_probe.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    if let Ok(client) = core_probe.rex.client() {
+                        let _ = reconcile(&core_probe, &client).await;
+                    }
+                }
+            });
+        }
+        RexServerEvent::WindowCreated { .. } | RexServerEvent::WindowClosed { .. } => {}
     }
 }
 
