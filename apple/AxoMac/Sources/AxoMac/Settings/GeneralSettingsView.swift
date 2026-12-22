@@ -1,5 +1,7 @@
+import AppKit
 import AxoDaemonManager
 import AxoProtocol
+import Carbon.HIToolbox
 import SwiftUI
 
 struct GeneralSettingsView: View {
@@ -15,6 +17,8 @@ struct GeneralSettingsView: View {
 
       AppUpdateSettingsSection(automatic: upgrades.automatic, canCheck: upgrades.phase == .idle,
         setEnabled: upgrades.setAutomaticUpdates, check: { upgrades.checkForUpdates() })
+
+      QuickOpenShortcutSettings()
 
       AssistantShortcutSettings()
 
@@ -75,6 +79,108 @@ struct GeneralSettingsView: View {
     .formStyle(.grouped)
     .scrollIndicators(.visible)
     .scrollIndicatorsFlash(onAppear: true)
+  }
+}
+
+private struct QuickOpenShortcutSettings: View {
+  private let quickOpen = QuickOpen.shared
+  @State private var isRecording = false
+  @State private var validationHint: String?
+  @State private var keyMonitor: Any?
+
+  var body: some View {
+    Section("Quick Open") {
+      LabeledContent("Open Sessions shortcut") {
+        HStack(spacing: 8) {
+          if isRecording {
+            Button("Type shortcut…") { stopRecording() }
+              .buttonStyle(.borderedProminent)
+              .controlSize(.small)
+          } else {
+            Button(quickOpen.shortcut?.displayString ?? "Off") { startRecording() }
+              .buttonStyle(.bordered)
+              .controlSize(.small)
+          }
+
+          if quickOpen.shortcut != .default {
+            Button("Reset") {
+              stopRecording()
+              validationHint = nil
+              quickOpen.setShortcut(.default)
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+          }
+
+          if quickOpen.shortcut != nil {
+            Button("Clear") {
+              stopRecording()
+              validationHint = nil
+              quickOpen.setShortcut(nil)
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+          }
+        }
+      }
+
+      if isRecording {
+        Text(
+          validationHint
+            ?? "Press a key combination with ⌘, ⌥, or ⌃ (or a function key). Press Escape to cancel."
+        )
+        .font(.caption)
+        .foregroundStyle(validationHint == nil ? .secondary : Color.orange)
+      } else if quickOpen.registrationFailed, let shortcut = quickOpen.shortcut {
+        Text(
+          "Couldn’t register \(shortcut.displayString). Another app or macOS shortcut may already use it."
+        )
+        .font(.caption)
+        .foregroundStyle(.orange)
+      } else {
+        Text(
+          "Opens the Sessions panel from any app. Works without Accessibility or Input Monitoring."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+      }
+    }
+    .onDisappear { stopRecording() }
+  }
+
+  private func startRecording() {
+    guard !isRecording else { return }
+    isRecording = true
+    validationHint = nil
+    quickOpen.setRecording(true)
+    keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+      MainActor.assumeIsolated {
+        let bareMods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if Int(event.keyCode) == kVK_Escape && bareMods.isEmpty {
+          stopRecording()
+          return
+        }
+        if let recorded = QuickOpenShortcut.from(event: event) {
+          validationHint = nil
+          quickOpen.setShortcut(recorded)
+          stopRecording()
+        } else {
+          validationHint = "Include ⌘, ⌥, or ⌃ (or use a function key). Press Escape to cancel."
+        }
+      }
+      return nil
+    }
+  }
+
+  private func stopRecording() {
+    if let monitor = keyMonitor {
+      NSEvent.removeMonitor(monitor)
+      keyMonitor = nil
+    }
+    if isRecording {
+      isRecording = false
+      quickOpen.setRecording(false)
+    }
   }
 }
 
