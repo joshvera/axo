@@ -2,7 +2,7 @@
 //! Status is readiness only. A paste is never an acknowledgement, and idle is never a reply.
 use crate::antigravity::terminal::{
     Selection,
-    approval::Approvals,
+    approval::{Approvals, Decision},
     hooks::{self, Hooks},
     transcript,
 };
@@ -63,6 +63,7 @@ pub struct Link {
     after_stop: Option<Instant>,
     brief: Option<String>,
     approvals: Approvals,
+    terminal_prompt: bool,
 }
 
 impl Link {
@@ -89,6 +90,7 @@ impl Link {
             after_stop: None,
             brief: None,
             approvals: Approvals::new(ask),
+            terminal_prompt: false,
         }
     }
 
@@ -178,7 +180,7 @@ impl Link {
                     let Some(request) = request else { return Ok(()) };
                     if self.request(request).await? { return Ok(()) }
                 }
-                accepted = self.approvals.wait() => self.approvals.resolve(accepted).await,
+                decision = self.approvals.wait() => self.approvals.resolve(decision).await,
             }
             if self.ready
                 && self.active.is_none()
@@ -217,7 +219,7 @@ impl Link {
         }
         let result = match request.action {
             Action::Shutdown => {
-                self.approvals.resolve(false).await;
+                self.approvals.resolve(Decision::Cancelled).await;
                 let _ = request.reply.send(Ok(Accepted));
                 return Ok(true);
             }
@@ -315,7 +317,7 @@ impl Link {
                         reply: request.reply,
                         deadline: Instant::now() + RECEIPT_LIMIT,
                     });
-                    self.approvals.resolve(false).await;
+                    self.approvals.resolve(Decision::Cancelled).await;
                     self.write(vec![3]).await?;
                     return Ok(false);
                 }
@@ -336,6 +338,16 @@ impl Link {
             let selected = frame["conversation_id"] == self.id
                 && frame["model"]["id"] == self.selection.label
                 && frame["model"]["effort"] == self.selection.effort.as_str();
+            let confirmation_pending =
+                selected && !self.approvals.pending() && frame["tool_confirmation_pending"] == true;
+            if confirmation_pending && !self.terminal_prompt {
+                self.terminal_prompt = true;
+                self.reconcile_by = None;
+                publish(Some(events::prompt_start("approval")))?;
+            } else if !confirmation_pending && self.terminal_prompt {
+                self.terminal_prompt = false;
+                publish(Some(events::prompt_end("approval")))?;
+            }
             self.ready = selected
                 && !self.approvals.pending()
                 && frame["agent_state"] == "idle"
@@ -359,13 +371,17 @@ impl Link {
                 if self.active.is_some() {
                     self.reconcile_by.get_or_insert(Instant::now() + IDLE_GRACE);
                 }
+            } else if confirmation_pending {
+                // A live terminal prompt (e.g. run_command) is positive evidence
+                // that AGY is blocked waiting for human input in the terminal.
+                self.reconcile_by = None;
             } else if selected && frame["agent_state"] == "working" && self.active.is_some() {
                 // A sampled idle state or incomplete Stop can precede further
                 // work. Continuing activity cannot extend a cancellation.
                 self.reconcile_by = None;
             } else if self.bound && !selected {
                 self.after_stop = None;
-                self.approvals.resolve(false).await;
+                self.approvals.resolve(Decision::Cancelled).await;
                 if self.active.is_some() || self.sent.is_some() || !self.queue.is_empty() {
                     self.reconcile_by.get_or_insert(Instant::now() + IDLE_GRACE);
                 }
@@ -413,7 +429,7 @@ impl Link {
                         if !frame["invocationNum"].as_u64().is_some_and(|n| n > 0) {
                             return Err(indeterminate());
                         }
-                        self.approvals.resolve(false).await;
+                        self.approvals.resolve(Decision::Cancelled).await;
                         active.inputs.push(text.to_owned());
                         self.log.steer(text)?;
                         for event in events::whole_message(events::user_message(text)) {
@@ -450,12 +466,16 @@ impl Link {
                 }
             }
             Some("Stop") if self.active.is_some() => {
+                if self.terminal_prompt {
+                    self.terminal_prompt = false;
+                    publish(Some(events::prompt_end("approval")))?;
+                }
                 if frame["fullyIdle"] != true {
-                    self.approvals.resolve(false).await;
+                    self.approvals.resolve(Decision::Cancelled).await;
                     self.reconcile_by.get_or_insert(Instant::now() + IDLE_GRACE);
                     return Ok(json!({}));
                 }
-                self.approvals.resolve(false).await;
+                self.approvals.resolve(Decision::Cancelled).await;
                 let active = self.active.take().ok_or_else(indeterminate)?;
                 if active.last_input() != Some(input(frame)?)
                     || frame["modelName"] != self.selection.cli_id

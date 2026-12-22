@@ -65,7 +65,7 @@ if "--no-server" in sys.argv:
     assert settings["statusLine"]["command"].endswith("agy-hook status")
     for event_name in ("PreInvocation","Stop"):
         assert config[event_name][0]["command"].endswith("agy-hook "+event_name)
-    assert config["PreToolUse"][0]["hooks"][0]["command"].endswith("agy-hook PreToolUse")
+    assert "PreToolUse" not in config
     assert not Path(".agents/hooks.json").exists()
     path=Path.home()/".gemini/antigravity-cli/brain"/conversation/".system_generated/logs/transcript_full.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,10 +185,11 @@ if "--no-server" in sys.argv:
             if case=="after-idle":status("idle")
             decision=event(hookEventName="PreToolUse",toolCall=call,**data)
             if case=="disconnect":
-                assert decision is None
+                assert decision is None, decision
                 with open("resume","rb") as gate:gate.read(1)
                 decision=event(hookEventName="PreToolUse",toolCall=call,**data)
-            expected={"accept":"auto_approve","foreign":None}.get(case,"deny")
+            expected={"accept":None,"decline":None,"withdraw":None,"after-idle":None,
+                "restart":None,"stop":None,"foreign":None}.get(case,"deny")
             assert decision.get("decision")==expected, decision
             if case=="accept":
                 assert event(hookEventName="PreToolUse",toolCall=call,**data)["decision"]=="deny"
@@ -199,10 +200,11 @@ if "--no-server" in sys.argv:
                 step("MODEL","GENERIC","private project details")
                 event(hookEventName="PreInvocation",invocationNum=1,**data)
             data["conversationId"]=conversation
-            if case=="restart":signal.pause()
+            if case=="restart":
+                with open("gate","rb") as gate:gate.read(1)
             if case=="stop":
-                assert os.read(0,1)==b"\x03"
-                event(hookEventName="Stop",terminationReason="USER_CANCELED",fullyIdle=True,**data)
+                step("MODEL","PLANNER_RESPONSE","answer "+name)
+                event(hookEventName="Stop",terminationReason="NO_TOOL_CALL",fullyIdle=True,**data)
                 status("idle")
                 continue
         if name=="first" and os.path.exists("gate"):

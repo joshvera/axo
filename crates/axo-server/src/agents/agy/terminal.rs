@@ -66,44 +66,15 @@ async fn native_terminal_late_turn_refusal_is_durable() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_terminal_approval_supersedes_provisional_idle() {
-    use axo_protocol::elicitation::{ElicitationAnswer, Reply};
     if !scripted_peer("native_terminal_approval_supersedes_provisional_idle") {
         return;
     }
     let (f, id) = terminal_fixture().await;
     let (sub, _) = prompt(&f, id, "permission-after-idle").await;
-    let questions = &f.core.questions;
-    f.until("approval shown", || !questions.pending().is_empty())
-        .await;
-    let q = questions.pending().pop().unwrap();
-    let held = service::submission(
-        &f.core,
-        &Principal::Person,
-        super::SubmissionParams {
-            agent_id: id.to_string(),
-            submission_id: sub.id.as_str().into(),
-            wait_ms: Some(2600),
-        },
-    )
-    .await
-    .unwrap();
-    let held: super::Submission = serde_json::from_value(held["submission"].clone()).unwrap();
-    assert_eq!(
-        held.state,
-        SubmissionState::Running,
-        "idle killed a pending approval: {held:?}"
-    );
-    questions
-        .resolve(
-            f.core.as_ref(),
-            &q.id,
-            ElicitationAnswer::Decline,
-            Reply::Bare,
-        )
-        .unwrap();
     let done = result(&f, id, &sub).await;
     assert_eq!(done.state, SubmissionState::Completed, "{done:?}");
     assert_eq!(done.reply.unwrap().text, "answer permission-after-idle");
+    assert!(f.core.questions.pending().is_empty());
     crate::sessions::close(&f.core, id).await.unwrap();
 }
 
@@ -641,14 +612,18 @@ async fn native_terminal_restart_with_pending_approval_and_follow_up() {
         return;
     }
     let (f, id) = terminal_fixture().await;
+    let _gate = barrier(&f, "gate");
     let previous = pid(&f.listed(id).unwrap(), PaneRole::Pi);
     let (active, _) = prompt(&f, id, "permission-restart").await;
-    f.until("pending approval", || {
-        !f.core.questions.pending().is_empty()
+    f.until("active turn dispatched", || {
+        fs::read_to_string(f.directory.join("agy.log"))
+            .unwrap()
+            .contains("permission-restart")
     })
     .await;
     let (queued, _) = prompt(&f, id, "queued").await;
     assert_eq!(queued.state, SubmissionState::Queued);
+    assert!(f.core.questions.pending().is_empty());
     let handle = f.core.registry.get(id).unwrap();
     assert!(!handle.with(|session| session.sleep_pi()).await.unwrap());
     crate::ops::restart_for_client(&f.core, id).await.unwrap();
@@ -761,7 +736,6 @@ async fn native_terminal_follow_up_waits_for_idle_and_refreshes_project_context(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_terminal_withdraws_a_disconnected_approval_once() {
-    use axo_protocol::elicitation::{ElicitationAnswer, Reply};
     use std::io::Write;
     if !scripted_peer("native_terminal_withdraws_a_disconnected_approval_once") {
         return;
@@ -771,24 +745,7 @@ async fn native_terminal_withdraws_a_disconnected_approval_once() {
     let mut resume = barrier(&f, "resume");
     let (sub, _) = prompt(&f, id, "permission-disconnect").await;
     let questions = &f.core.questions;
-    f.until("Axo question opened", || !questions.pending().is_empty())
-        .await;
-    let q = questions.pending().pop().unwrap();
     gate.write_all(b"x").unwrap();
-    f.until("hook EOF retired the question", || {
-        questions.pending().is_empty()
-    })
-    .await;
-    assert!(
-        questions
-            .resolve(
-                f.core.as_ref(),
-                &q.id,
-                ElicitationAnswer::Accept,
-                Reply::Bare
-            )
-            .is_err()
-    );
     resume.write_all(b"x").unwrap();
     let result = result(&f, id, &sub).await;
     assert_eq!(result.state, SubmissionState::Completed, "{result:?}");
@@ -820,7 +777,6 @@ async fn native_terminal_adopts_an_existing_history_without_a_native_cursor() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_terminal_permissions() {
-    use axo_protocol::elicitation::{ElicitationAnswer, Reply};
     if !scripted_peer("native_terminal_permissions") {
         return;
     }
@@ -846,44 +802,14 @@ async fn native_terminal_permissions() {
             format!("permission-{case}")
         };
         let (sub, _) = prompt(&f, id, &text).await;
-        if matches!(case, "accept" | "decline" | "withdraw" | "stop") {
-            f.until(
-                "the native Axo tool call reached the question service",
-                || {
-                    !questions.pending().is_empty()
-                        || f.listed(id).unwrap().status == axo_protocol::SessionStatus::Unavailable
-                },
-            )
-            .await;
-            let q = questions
-                .pending()
-                .pop()
-                .expect("missing Axo question for native AGY");
-            assert_eq!(q.session_id, id);
-            assert!(q.message.contains("axo/projects_get") && q.message.contains("test-project"));
-            let answer = |choice| questions.resolve(f.core.as_ref(), &q.id, choice, Reply::Bare);
-            match case {
-                "accept" => {
-                    answer(ElicitationAnswer::Accept).unwrap();
-                }
-                "decline" => {
-                    answer(ElicitationAnswer::Decline).unwrap();
-                }
-                "withdraw" => assert!(questions.cancel(f.core.as_ref(), &q.id)),
-                _ => assert!(crate::ops::cancel_turn(&f.core, id).await.unwrap()),
-            }
-            f.until("question retired", || questions.pending().is_empty())
-                .await;
-            assert!(answer(ElicitationAnswer::Accept).is_err());
-        }
         let done = result(&f, id, &sub).await;
-        if case == "stop" {
-            assert_eq!(done.state, SubmissionState::Cancelled);
-        } else {
-            assert_eq!(done.state, SubmissionState::Completed, "{done:?}");
-            if case == "accept" {
-                assert_eq!(done.reply.unwrap().text, "answer permission-accept");
-            }
+        assert_eq!(done.state, SubmissionState::Completed, "{case}: {done:?}");
+        assert!(
+            questions.pending().is_empty(),
+            "{case}: unexpected Axo question"
+        );
+        if case == "accept" {
+            assert_eq!(done.reply.unwrap().text, "answer permission-accept");
         }
     }
     crate::sessions::close(&f.core, id).await.unwrap();

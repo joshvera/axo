@@ -250,9 +250,6 @@ impl<'a> Exchange<'a> {
             }
             return Ok(());
         }
-        if step.status != "DONE" {
-            return Err(invalid("unfinished transcript step"));
-        }
         // AGY 1.6.1 records one opaque GENERIC result per native or MCP call.
         // These rows never authorize a tool or provide the assistant reply.
         if !step.tool_calls.is_empty() && step.kind != "PLANNER_RESPONSE" {
@@ -260,6 +257,7 @@ impl<'a> Exchange<'a> {
         }
         if self.pending_results > 0 {
             if step.kind != "GENERIC"
+                || !matches!(step.status.as_str(), "DONE" | "ERROR" | "RUNNING")
                 || step.source.as_deref() != Some("MODEL")
                 || step.model.as_deref().is_some_and(|m| m != self.cli_id)
                 || step.content.is_none()
@@ -268,6 +266,9 @@ impl<'a> Exchange<'a> {
             }
             self.pending_results -= 1;
             return Ok(());
+        }
+        if step.status != "DONE" {
+            return Err(invalid("unfinished transcript step"));
         }
         match step.kind.as_str() {
             "SYSTEM_MESSAGE" => {}
@@ -312,7 +313,10 @@ impl<'a> Exchange<'a> {
     }
 
     fn finish(self, end: Option<u64>) -> io::Result<(u64, Option<String>)> {
-        if !self.matched || self.inputs.len() != 0 || (self.completed && self.answer.is_none()) {
+        if !self.matched
+            || self.inputs.len() != 0
+            || (self.completed && (self.answer.is_none() || self.pending_results != 0))
+        {
             return Err(invalid("incomplete or unconfirmed exchange"));
         }
         Ok((
@@ -525,6 +529,123 @@ mod tests {
         }
         steps[3].tool_calls[0].args = serde_json::Value::Null;
         assert!(check(&steps).is_err(), "malformed native call");
+    }
+
+    #[test]
+    fn generic_error_rows_after_denied_or_failed_calls_recover_final_reply() {
+        let read = ToolCall {
+            name: "read_file".into(),
+            args: serde_json::json!({"Path": "/workspace/notes.md"}),
+        };
+        let lookup = ToolCall {
+            name: "call_mcp_tool".into(),
+            args: serde_json::json!({
+                "ServerName": "axo", "ToolName": "agents_get", "Arguments": {"id": "wrong-key"}
+            }),
+        };
+        let delete = ToolCall {
+            name: "call_mcp_tool".into(),
+            args: serde_json::json!({
+                "ServerName": "axo", "ToolName": "agents_delete",
+                "Arguments": {"agentId": "wintermute:old", "mode": "archive"}
+            }),
+        };
+        let batch = |i, calls| Step {
+            content: None,
+            tool_calls: calls,
+            ..planner(i, "")
+        };
+        let generic = |i, status: &str, text: &str| Step {
+            kind: "GENERIC".into(),
+            status: status.into(),
+            model: None,
+            ..planner(i, text)
+        };
+        let steps = vec![
+            user(0, "retire"),
+            batch(1, vec![read.clone(), lookup.clone(), lookup]),
+            generic(2, "DONE", "file contents"),
+            generic(3, "ERROR", "Encountered error: unknown argument id"),
+            generic(4, "ERROR", "Encountered error: unknown argument id"),
+            batch(5, vec![read, delete]),
+            generic(6, "DONE", "more file contents"),
+            generic(7, "ERROR", "tool call denied by pre-tool hook"),
+            planner(8, "Could not retire because confirmation timed out."),
+        ];
+        let check = |rows: &[Step]| exchange(&records(rows)[..], "retire", None);
+        assert_eq!(
+            check(&steps).unwrap(),
+            (8, "Could not retire because confirmation timed out.".into())
+        );
+        // Tool error output is never treated as the final reply.
+        assert!(check(&steps[..8]).is_err());
+        // Unknown GENERIC status is still rejected.
+        let mut unknown = steps.clone();
+        unknown[7].status = "UNKNOWN".into();
+        assert!(check(&unknown).is_err());
+        // A non-DONE planner response is still rejected.
+        let mut bad_planner = steps.clone();
+        bad_planner[8].status = "ERROR".into();
+        assert!(check(&bad_planner).is_err());
+        // An ERROR GENERIC outside a pending batch is still rejected.
+        let stray = vec![
+            user(0, "retire"),
+            generic(1, "ERROR", "orphan error"),
+            planner(2, "reply"),
+        ];
+        assert!(check(&stray).is_err());
+    }
+
+    #[test]
+    fn background_running_tool_rows_followed_by_cancel_recover_final_reply() {
+        let run = ToolCall {
+            name: "run_command".into(),
+            args: serde_json::json!({"CommandLine": "sleep 1", "WaitMsBeforeAsync": 100}),
+        };
+        let kill = ToolCall {
+            name: "manage_task".into(),
+            args: serde_json::json!({"Action": "kill", "TaskId": "task-1"}),
+        };
+        let batch = |i, calls| Step {
+            content: None,
+            tool_calls: calls,
+            ..planner(i, "")
+        };
+        let generic = |i, status: &str, text: &str| Step {
+            kind: "GENERIC".into(),
+            status: status.into(),
+            model: None,
+            ..planner(i, text)
+        };
+        let notice = |i, text: &str| Step {
+            kind: "SYSTEM_MESSAGE".into(),
+            source: Some("SYSTEM".into()),
+            model: None,
+            ..user(i, text)
+        };
+        let steps = vec![
+            user(0, "consolidate"),
+            batch(1, vec![run.clone(), run]),
+            generic(2, "RUNNING", "Tool is running as a background task"),
+            generic(3, "RUNNING", "Tool is running as a background task"),
+            batch(4, vec![kill.clone(), kill]),
+            generic(5, "DONE", "Task cancelled."),
+            generic(6, "DONE", "Task cancelled."),
+            notice(7, "Task 1 was canceled"),
+            notice(8, "Task 2 was canceled"),
+            planner(9, "Consolidated tabs."),
+        ];
+        let check = |rows: &[Step]| exchange(&records(rows)[..], "consolidate", None);
+        assert_eq!(check(&steps).unwrap(), (9, "Consolidated tabs.".into()));
+        assert!(check(&steps[..4]).is_err());
+        assert!(check(&steps[..9]).is_err());
+        // RUNNING outside a pending tool batch is still rejected.
+        let stray = vec![
+            user(0, "consolidate"),
+            generic(1, "RUNNING", "orphan running"),
+            planner(2, "Consolidated tabs."),
+        ];
+        assert!(check(&stray).is_err());
     }
 
     #[test]

@@ -38,10 +38,7 @@ impl Hooks {
         fs::write(
             workspace.join("hooks.json"),
             serde_json::to_vec(&json!({
-                "axo": {"PreInvocation":[callback("PreInvocation")],"Stop":[callback("Stop")],
-                    "PreToolUse":[{"matcher":"call_mcp_tool","hooks":[
-                        {"type":"command","command":"\"$AXOD\" agy-hook PreToolUse","timeout":315}
-                    ]}]}
+                "axo": {"PreInvocation":[callback("PreInvocation")],"Stop":[callback("Stop")]}
             }))?,
         )?;
         Ok(Self { listener, root })
