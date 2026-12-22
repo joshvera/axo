@@ -1008,6 +1008,21 @@ pub(crate) async fn prompt(
         return Err(ManagedError::new(ErrorCode::Busy, "Agent is being configured."));
     }
 
+    // A queued prompt may outlive the caller waiting for its receipt. Reject
+    // invalid terminal syntax before the submission becomes durable.
+    if axo_agent::antigravity::terminal::enabled()
+        && core
+            .catalog
+            .record(session_id)
+            .is_some_and(|r| r.agent == axo_agent::AgentKind::Agy)
+        && !axo_agent::antigravity::terminal::valid_input(&params.text)
+    {
+        return Err(ManagedError::new(
+            ErrorCode::Unsupported,
+            "The AGY terminal requires plain text without shell or slash commands.",
+        ));
+    }
+
     // Check per-harness delivery support BEFORE recording anything (§5.4 / Phase 6).
     if let Some(record) = core.catalog.record(session_id)
         && !supports_delivery(record.agent, delivery)

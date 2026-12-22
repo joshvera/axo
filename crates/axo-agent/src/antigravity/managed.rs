@@ -1,4 +1,4 @@
-//! A single writer for a managed ACP conversation. Never reconstruct prompts from the log.
+//! A single writer for a managed AGY conversation. Never reconstruct prompts from the log.
 use crate::antigravity::{Installed, LinkRequests, wire::Connection};
 use crate::channel::WhileRunning;
 use crate::transcript::{PiHeader, rfc3339_utc};
@@ -33,7 +33,7 @@ pub struct Session {
 
 // Ask the CLI for registration instead of parsing provider settings. It reports status
 // only. Even an enabled server may still require interactive authentication.
-async fn native_axo(
+pub(super) async fn native_axo(
     installed: &Installed,
     cwd: &std::path::Path,
     launch: &Launch,
@@ -153,7 +153,16 @@ impl Installed {
         let mut connection = Connection::spawn(self, &cwd)?;
         let caps = connection.initialize(self.version).await?;
         let session = connection.open(&cwd, None, &caps, None).await?;
-        let models = connection.models();
+        let models = if crate::antigravity::terminal::enabled() {
+            let profile = crate::antigravity::terminal::profile();
+            connection
+                .offers("model", &profile.id)
+                .then_some(profile)
+                .into_iter()
+                .collect()
+        } else {
+            connection.models()
+        };
         if caps["sessionCapabilities"]["close"].is_object() {
             connection.close_session(&session).await?;
         }
@@ -186,16 +195,17 @@ impl Session {
 }
 
 pub(super) struct Log {
-    _lock: WriterLock,
+    pub(super) lock: WriterLock,
     file: File,
     parent: Option<String>,
     pub seen: HashSet<CommandId>,
-    instructions: Box<dyn Fn() -> String + Send + Sync>,
-    selected: Option<(String, String)>,
+    pub(super) instructions: Box<dyn Fn() -> String + Send + Sync>,
+    pub(super) selected: Option<(String, String)>,
+    pub(super) last_step: Option<u64>,
 }
 
 impl Log {
-    fn open(
+    pub(super) fn open(
         transcript: &std::path::Path,
         header: &PiHeader,
         resuming: bool,
@@ -211,6 +221,7 @@ impl Log {
             .open(transcript)?;
         let mut parent = None;
         let mut selected = None;
+        let mut last_step = None;
         let mut seen = HashSet::new();
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("agy requires a regular transcript file"));
@@ -247,6 +258,9 @@ impl Log {
                 if entry["customType"] == "axo.agy.selection" {
                     selected = Some(serde_json::from_value(entry["data"].clone())?);
                 }
+                if entry["customType"] == "axo.agy.nativeStep" {
+                    last_step = Some(serde_json::from_value(entry["data"].clone())?);
+                }
                 if entry["customType"] == "axo.command" {
                     let id = entry["data"]["commandId"]
                         .as_str()
@@ -259,16 +273,17 @@ impl Log {
             }
         }
         Ok(Self {
-            _lock: lock,
+            lock,
             file,
             parent,
             seen,
             selected,
+            last_step,
             instructions,
         })
     }
 
-    fn append(&mut self, mut entry: Value) -> io::Result<()> {
+    pub(super) fn append(&mut self, mut entry: Value) -> io::Result<()> {
         let id = axo_protocol::new_uuid_v4()?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -294,21 +309,41 @@ impl Log {
     }
 
     pub fn begin(&mut self, command: Option<&CommandId>, text: &str) -> io::Result<String> {
+        self.record_input(command, text)?;
+        let brief = (self.instructions)();
+        Ok(format!("{brief}\n\nUser message:\n{text}"))
+    }
+
+    pub(super) fn record_input(
+        &mut self,
+        command: Option<&CommandId>,
+        text: &str,
+    ) -> io::Result<()> {
         let id = match command {
             Some(id) => id.as_str().to_owned(),
             None => axo_protocol::new_uuid_v4()?,
         };
         self.append(json!({"type":"custom","customType":"axo.command","data":{"commandId":id}}))?;
-        self.append(json!({"type":"message","message":crate::vocabulary::user_message(text)}))?;
-        self.file.sync_data()?;
-        let brief = (self.instructions)();
-        Ok(format!("{brief}\n\nUser message:\n{text}"))
+        self.steer(text)
     }
 
-    pub fn finish(&mut self, turn: &super::Turn, reason: &str) -> io::Result<()> {
-        if reason == "end_turn" && !turn.text.trim().is_empty() {
-            self.append(json!({"type":"message","message":crate::vocabulary::assistant_message(&turn.text)}))?;
-        } else if let Some(command) = &turn.command {
+    /// Additional human input within the same native turn has no new command boundary.
+    pub(super) fn steer(&mut self, text: &str) -> io::Result<()> {
+        self.append(json!({"type":"message","message":crate::vocabulary::user_message(text)}))?;
+        self.file.sync_data()
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        command: Option<&CommandId>,
+        text: &str,
+        reason: &str,
+    ) -> io::Result<()> {
+        if reason == "end_turn" && !text.trim().is_empty() {
+            self.append(
+                json!({"type":"message","message":crate::vocabulary::assistant_message(text)}),
+            )?;
+        } else if let Some(command) = command {
             let kind = if reason == "cancelled" {
                 "axo.command.cancelled"
             } else {

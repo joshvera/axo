@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use axo_ipc::stop::Stop;
 use axo_managed_agents::{Delivery, ManagedId, SubmissionError, SubmissionReply, SubmissionState};
+use axo_protocol::commands::CommandId;
 use axo_protocol::{Event, EventScope, PaneRole, SessionId, SessionStatus, ShellActivity};
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -217,7 +218,74 @@ pub(crate) async fn reconcile_session(
     session_id: SessionId,
     reason: ReconcileReason,
 ) {
-    let open = match core
+    reconcile_matching(core, session_id, reason, None).await;
+}
+
+/// A queued follow-up can be dropped. An explicit turn already has a
+/// Running handle, so its refusal must instead be reported as a failure.
+pub(crate) async fn record_agy_refusal(
+    core: &Core,
+    session_id: SessionId,
+    command: CommandId,
+    reason: &'static str,
+) {
+    let result = core
+        .store
+        .call(move |db| {
+            let Some(row) = axo_store::find_submission_by_command_id(db, session_id, &command)?
+            else {
+                return Ok(false);
+            };
+            match row.state {
+                SubmissionState::Queued => axo_store::transition_submission(
+                    db,
+                    &row.id,
+                    SubmissionState::Dropped,
+                    None,
+                    None,
+                ),
+                SubmissionState::Running => axo_store::transition_submission(
+                    db,
+                    &row.id,
+                    SubmissionState::Failed,
+                    None,
+                    Some(&SubmissionError {
+                        code: reason.into(),
+                        message: "AGY refused the queued prompt before dispatch.".into(),
+                    }),
+                ),
+                _ => Ok(false),
+            }
+        })
+        .await;
+    match result {
+        Ok(true) => core.submissions.notify(),
+        Ok(false) => {}
+        Err(error) => log::warn!(
+            "event=managed_agents.refusal_unsaved session_id={session_id} reason={error}"
+        ),
+    }
+}
+
+/// Only commands belonging to the retiring link may be dropped on its exit.
+/// The session actor can already have accepted prompts for the replacement.
+pub(crate) async fn reconcile_agy_exit(
+    core: &Arc<Core>,
+    session_id: SessionId,
+    issued: &HashSet<CommandId>,
+) {
+    if !issued.is_empty() {
+        reconcile_matching(core, session_id, ReconcileReason::PiExited, Some(issued)).await;
+    }
+}
+
+async fn reconcile_matching(
+    core: &Arc<Core>,
+    session_id: SessionId,
+    reason: ReconcileReason,
+    issued: Option<&HashSet<CommandId>>,
+) {
+    let mut open = match core
         .store
         .call(move |db| axo_store::list_open_submissions_for_session(db, session_id))
         .await
@@ -226,6 +294,12 @@ pub(crate) async fn reconcile_session(
         _ => return,
     };
 
+    if let Some(issued) = issued {
+        open.retain(|row| issued.contains(&row.command_id));
+        if open.is_empty() {
+            return;
+        }
+    }
     let deliveries: HashMap<String, Delivery> = open
         .iter()
         .map(|row| (row.command_id.as_str().to_ascii_lowercase(), row.delivery))
@@ -287,7 +361,7 @@ pub(crate) async fn reconcile_session(
                     any_changed = true;
                 }
             }
-            // ACP writes assistant text only after a matching end_turn. A stale
+            // AGY writes assistant text only after a confirmed turn. A stale
             // settlement event from the preceding prompt cannot cancel a follow-up.
             if agy && ev.last_assistant_text.is_none() {
                 let error = if evidence.failed.contains(cmd_key) {
@@ -421,6 +495,15 @@ pub(crate) async fn reconcile_session(
 
 /// Settles every open submission found in SQLite on daemon startup from its transcript.
 pub(crate) async fn reconcile_on_startup(core: &Arc<Core>) {
+    reconcile_open(core, ReconcileReason::Startup).await;
+}
+
+pub(super) async fn reconcile_after_lag(core: &Arc<Core>) {
+    // A missed broadcast provides no evidence that a running AGY process died.
+    reconcile_open(core, ReconcileReason::Progress).await;
+}
+
+async fn reconcile_open(core: &Arc<Core>, agy_reason: ReconcileReason) {
     let open = match core
         .store
         .call(|db| axo_store::list_open_submissions(db))
@@ -428,15 +511,30 @@ pub(crate) async fn reconcile_on_startup(core: &Arc<Core>) {
     {
         Ok(rows) => rows,
         Err(err) => {
-            log::warn!("event=managed_agents.startup_reconcile_failed reason={err}");
+            log::warn!("event=managed_agents.open_reconcile_failed reason={err}");
             return;
         }
     };
-    core.submissions
-        .mark_restored_open(open.iter().map(|row| row.id.clone()));
-    let session_ids: HashSet<SessionId> = open.into_iter().map(|row| row.session_id).collect();
-    for session_id in session_ids {
-        reconcile_session(core, session_id, ReconcileReason::Startup).await;
+    let mut sessions = HashMap::new();
+    for row in open {
+        sessions
+            .entry(row.session_id)
+            .or_insert_with(Vec::new)
+            .push(row.id);
+    }
+    for (session_id, ids) in sessions {
+        let reason = if agy_reason == ReconcileReason::Progress
+            && core
+                .catalog
+                .record(session_id)
+                .is_some_and(|row| row.agent == axo_agent::AgentKind::Agy)
+        {
+            ReconcileReason::Progress
+        } else {
+            core.submissions.mark_restored_open(ids);
+            ReconcileReason::Startup
+        };
+        reconcile_session(core, session_id, reason).await;
     }
 }
 
@@ -452,7 +550,7 @@ pub(crate) fn spawn_tracker(core: Arc<Core>, stop: Stop) {
                     match received {
                         Ok(event) => handle_event(&core, &event).await,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            reconcile_on_startup(&core).await;
+                            reconcile_after_lag(&core).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
@@ -483,14 +581,15 @@ async fn handle_event(core: &Arc<Core>, event: &Event) {
             shell_id,
             activity: ShellActivity::Exited,
         } => {
-            let is_pi_shell = core
-                .catalog
-                .record(*session_id)
-                .is_some_and(|rec| {
-                    rec.shells
+            let is_pi_shell = core.catalog.record(*session_id).is_some_and(|rec| {
+                // AGY exits reconcile synchronously in the session actor.
+                // A delayed shell event cannot identify the old runtime.
+                rec.agent != axo_agent::AgentKind::Agy
+                    && rec
+                        .shells
                         .iter()
                         .any(|s| s.id == *shell_id && s.role == PaneRole::Pi)
-                });
+            });
             if is_pi_shell {
                 reconcile_session(core, *session_id, ReconcileReason::PiExited).await;
             }

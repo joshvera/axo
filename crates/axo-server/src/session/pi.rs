@@ -10,6 +10,7 @@
 //! starts a new one on the same transcript once it has exited. Putting an idle one to sleep
 //! (RFD0045) is the same without the start: its pane is dormant once it has exited.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ use axo_agent::{
     Activity, AgentCommand, AgentCommands, AgentEvent, AgentKind, CommandResult, FORK_EXEC_WINDOW,
     RejectReason, WriterLock,
 };
+use axo_protocol::commands::CommandId;
 use axo_protocol::{Event, PaneRole, PiCommandInfo, PiModelInfo, SessionStatus, ThinkingLevel};
 use axo_pty::WindowSize;
 use serde_json::Value;
@@ -122,6 +124,9 @@ pub(crate) struct Pi {
     pub(crate) controls: PiControls,
     /// Prompts waiting for it to come up, oldest first.
     queued: Vec<QueuedPrompt>,
+    /// Commands handed to this AGY runtime. Admissions still in flight and
+    /// prompts waiting for its replacement belong to neither the old link nor its exit.
+    agy_commands: HashSet<CommandId>,
     /// The queue is being sent to the running Pi: new prompts queue behind it, so they reach Pi
     /// in the order they were taken.
     flushing: bool,
@@ -172,6 +177,7 @@ impl Pi {
             activity: None,
             controls: PiControls::default(),
             queued: Vec::new(),
+            agy_commands: HashSet::new(),
             flushing: false,
             restart: false,
             restart_waiters: Vec::new(),
@@ -308,6 +314,7 @@ pub(crate) struct Launched {
 
 pub(crate) enum LaunchedAgent {
     Agy(Box<axo_agent::antigravity::Session>),
+    AgyTerminal(Box<axo_agent::antigravity::terminal::Terminal>),
     Pi(LaunchedPi),
     /// Codex's server, its TUI and their thread (RFD0072).
     Codex(axo_agent::codex::CodexProcess),
@@ -421,6 +428,17 @@ async fn launch_agy(
     let mut environment = session_agent_environment(&core, id);
     environment.push(("AXO_SESSION_ID", request.session_uuid.clone().into()));
     environment.push(("AXO_PANE_ID", request.pane_id.into()));
+    let native = axo_agent::antigravity::terminal::enabled();
+    // Binding happens before spawn. A retry after spawn failure must reuse the
+    // persisted conversation even if the in-memory row has not been updated.
+    let conversation = if native && request.conversation.is_none() {
+        core.store
+            .call(move |db| axo_store::open_session_agent(db, id))
+            .await?
+            .1
+    } else {
+        request.conversation
+    };
     let questions = Arc::downgrade(&core);
     let launch = axo_agent::antigravity::Launch {
         ask: Box::new(move |message| {
@@ -452,12 +470,28 @@ async fn launch_agy(
             .ok_or_else(|| invalid_data("agy requires a transcript"))?,
         folder: request.folder,
         environment,
-        conversation: request.conversation,
+        conversation,
         mcp_url: endpoint.clone(),
         instructions: Box::new(move || {
             agent_guidance(id, &endpoint, crate::session_context::turn_brief(&path))
         }),
     };
+    if native {
+        let prepared = installed
+            .prepare_terminal(launch, server_standing(&core, id))
+            .await?;
+        let conversation = prepared.id.clone();
+        core.store
+            .call(move |db| axo_store::bind_agent_conversation(db, id, &conversation))
+            .await?;
+        let terminal = tokio::task::spawn_blocking(move || prepared.spawn(request.size))
+            .await
+            .map_err(io::Error::other)??;
+        return Ok(Launched {
+            in_flight,
+            agent: LaunchedAgent::AgyTerminal(Box::new(terminal)),
+        });
+    }
     let session = installed.launch(launch, server_standing(&core, id)).await?;
     // A failed durable binding must never accept work on a throwaway conversation.
     let conversation = session.id.clone();
@@ -912,12 +946,16 @@ impl Session {
             return;
         };
         let (shell_id, pane_id) = (pi.shell_id, pi.pane_id.clone());
-        if let Ok(Launched {
-            agent: LaunchedAgent::Agy(session),
-            ..
-        }) = &result
-        {
-            self.row.agent_conversation = Some(session.id.clone());
+        if let Ok(launched) = &result {
+            match &launched.agent {
+                LaunchedAgent::Agy(session) => {
+                    self.row.agent_conversation = Some(session.id.clone())
+                }
+                LaunchedAgent::AgyTerminal(terminal) => {
+                    self.row.agent_conversation = Some(terminal.link.id.clone());
+                }
+                _ => {}
+            }
         }
         let started = result.and_then(|launched| self.follow(launched, shell_id, pane_id));
         let Followed {
@@ -937,8 +975,19 @@ impl Session {
                     error.kind()
                 );
                 if let Some(pi) = &mut self.pi {
-                    pi.queued.clear();
+                    let queued = std::mem::take(&mut pi.queued);
                     pi.restart = false;
+                    if self.row.agent == AgentKind::Agy {
+                        // These submissions can already have been acknowledged while
+                        // the caller waited for a replacement process to bind.
+                        let pending = queued
+                            .iter()
+                            .filter_map(QueuedPrompt::command_id)
+                            .cloned()
+                            .collect();
+                        crate::agents::tracker::reconcile_agy_exit(&self.core, self.id, &pending)
+                            .await;
+                    }
                 }
                 for waiter in waiters {
                     let _ = waiter.send(Err(error.to_string()));
@@ -1006,6 +1055,40 @@ impl Session {
             agent,
         } = launched;
         match agent {
+            LaunchedAgent::AgyTerminal(terminal) => {
+                let axo_agent::antigravity::terminal::Terminal { pty, link: session } = *terminal;
+                let identity = ProcessIdentity::of(pty.child.id());
+                let running = Running::new(
+                    PaneRole::Pi,
+                    Some(pane_id),
+                    self.row.folder.clone(),
+                    pty,
+                    None,
+                )?;
+                let runtime_id = running.runtime_id;
+                let (link, requests) = axo_agent::antigravity::command_channel();
+                let mailbox = self.mailbox();
+                let link_task = tokio::spawn(async move {
+                    let result = session
+                        .run(requests, |event| {
+                            mailbox.upgrade().is_some_and(|mailbox| {
+                                mailbox.send(Message::Link { runtime_id, event }).is_ok()
+                            })
+                        })
+                        .await;
+                    if let Some(mailbox) = mailbox.upgrade() {
+                        let _ = mailbox.send(Message::AgyExited { runtime_id, result });
+                    }
+                });
+                Ok(Followed {
+                    running: Some(running),
+                    runtime_id,
+                    identity,
+                    link: AgentCommands::Agy(link),
+                    link_task,
+                    thread_id: None,
+                })
+            }
             LaunchedAgent::Agy(session) => {
                 let runtime_id = RuntimeId::next();
                 let (link, requests) = axo_agent::antigravity::command_channel();
@@ -1271,12 +1354,29 @@ impl Session {
     }
 
     pub(super) async fn agy_exited(&mut self) {
-        crate::agents::tracker::reconcile_session(
-            &self.core,
-            self.id,
-            crate::agents::tracker::ReconcileReason::PiExited,
-        )
-        .await;
+        // A terminal-backed link can finish before its process. Give the child
+        // time to exit and release the writer lock. Only the pane exit may
+        // reconcile submissions and hand the conversation to another writer.
+        if let Some(pi) = &self.pi
+            && let Some(running) = self.panes.get(&pi.shell_id)
+        {
+            self.terminate_wedged_pi(running.runtime_id);
+            return;
+        }
+        if let Some(pi) = &mut self.pi {
+            let mut issued = std::mem::take(&mut pi.agy_commands);
+            if !pi.restart {
+                // pi_exited transfers this queue only on restart. Otherwise
+                // its undelivered commands must be settled with the old link.
+                issued.extend(
+                    pi.queued
+                        .iter()
+                        .filter_map(QueuedPrompt::command_id)
+                        .cloned(),
+                );
+            }
+            crate::agents::tracker::reconcile_agy_exit(&self.core, self.id, &issued).await;
+        }
         self.pi_exited().await;
     }
 
@@ -1292,7 +1392,7 @@ impl Session {
         if current != runtime_id {
             return;
         }
-        if self.row.agent == AgentKind::Agy {
+        if self.row.agent == AgentKind::Agy && !self.panes.contains_key(&pi.shell_id) {
             if let Some(Pi {
                 state: PiState::Running { link_task, .. },
                 ..
@@ -1569,6 +1669,9 @@ impl Session {
         let taking = pi.connected() && !pi.restart && !pi.flushing;
         let admitted = match &pi.state {
             PiState::Running { link, .. } if taking => {
+                if matches!(link, AgentCommands::Agy(_)) {
+                    pi.agy_commands.extend(prompt.command_id.iter().cloned());
+                }
                 pi.recovery = Recovery::None;
                 Ok(Admission::Send {
                     link: link.clone(),
@@ -1890,6 +1993,10 @@ impl Session {
     /// Sends `queued` to the running Pi in order, then takes whatever queued behind it meanwhile.
     fn flush(&mut self, runtime_id: RuntimeId, link: AgentCommands, queued: Vec<QueuedPrompt>) {
         let Some(pi) = &mut self.pi else { return };
+        if matches!(link, AgentCommands::Agy(_)) {
+            pi.agy_commands
+                .extend(queued.iter().filter_map(QueuedPrompt::command_id).cloned());
+        }
         pi.flushing = true;
         log::info!(
             "event=session.pi_prompts_flushed session_id={} count={}",
@@ -1897,9 +2004,10 @@ impl Session {
             queued.len()
         );
         let mailbox = self.mailbox();
+        let core = Arc::clone(&self.core);
         tokio::spawn(async move {
             for prompt in queued {
-                prompt.deliver(&link).await;
+                prompt.deliver(&link, &core).await;
             }
             if let Some(mailbox) = mailbox.upgrade() {
                 let _ = mailbox.send(Message::Job(Box::new(move |session| {
@@ -2184,6 +2292,13 @@ pub(super) fn stop_unwanted(message: Message) {
     let grace = axo_agent::pi::STOP_GRACE;
     match agent {
         LaunchedAgent::Agy(_) => {}
+        LaunchedAgent::AgyTerminal(mut process) => {
+            tokio::spawn(async move {
+                axo_pty::process::stop_async(&mut process.pty.child, grace).await;
+                drop(process);
+                drop(in_flight);
+            });
+        }
         LaunchedAgent::Pi(launched) => {
             let mut process = launched.process;
             tokio::spawn(async move {

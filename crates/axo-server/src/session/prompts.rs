@@ -239,8 +239,12 @@ impl QueuedPrompt {
         )
     }
 
+    pub(crate) fn command_id(&self) -> Option<&CommandId> {
+        self.prompt.command_id.as_ref()
+    }
+
     /// Sends it on `link`, oldest first, and tells whoever waits.
-    pub(crate) async fn deliver(mut self, link: &AgentCommands) {
+    pub(crate) async fn deliver(mut self, link: &AgentCommands, core: &crate::core::Core) {
         let sent = send(link, &self.prompt).await;
         if let Err(error) = &sent {
             log::warn!(
@@ -248,6 +252,20 @@ impl QueuedPrompt {
                 self.target,
                 refusal(error)
             );
+            // A slow bind may have outlived the original caller's receipt.
+            // Preserve definitive refusals even if nobody is still listening.
+            if matches!(link, AgentCommands::Agy(_))
+                && error.not_taken()
+                && let Some(command) = self.prompt.command_id.clone()
+            {
+                crate::agents::tracker::record_agy_refusal(
+                    core,
+                    self.target,
+                    command,
+                    refusal(error),
+                )
+                .await;
+            }
         }
         if let Some(receipt) = self.receipt.take() {
             let _ = receipt.send(sent);
@@ -378,6 +396,13 @@ pub(crate) async fn send(link: &AgentCommands, prompt: &Prompt) -> Result<(), Pr
     {
         Ok(CommandResult::Accepted) => Ok(()),
         Ok(CommandResult::Rejected(RejectReason::Busy)) => Err(PromptError::Busy),
+        Ok(CommandResult::Rejected(RejectReason::Invalid))
+            if matches!(link, AgentCommands::Agy(_)) =>
+        {
+            Err(PromptError::Invalid(
+                "AGY rejected the prompt before dispatch",
+            ))
+        }
         Ok(CommandResult::Rejected(reason)) => Err(PromptError::Unavailable(
             format!("{reason:?}").to_lowercase(),
         )),

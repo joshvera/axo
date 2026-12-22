@@ -1,6 +1,7 @@
-//! Native Antigravity ACP sessions.
+//! Managed Antigravity sessions.
 mod managed;
 mod permission;
+pub mod terminal;
 use crate::antigravity::permission::Permission;
 use axo_protocol::elicitation::ElicitationAction;
 pub use managed::{Launch, Session};
@@ -554,7 +555,7 @@ fn receive(
         let result = wire::response(frame, turn.id)?;
         let reason = result["stopReason"].as_str().ok_or_else(wire::invalid)?;
         if let Some(log) = log {
-            log.finish(&turn, reason)?;
+            log.finish(turn.command.as_ref(), &turn.text, reason)?;
         }
         if !turn.text.is_empty() && !publish(events::message_end(&turn.text)) {
             return Ok(false);

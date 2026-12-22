@@ -1,11 +1,77 @@
-# Antigravity ACP checkpoint
+# Managed Antigravity sessions
+
+## Native terminal experiment
+
+On Unix, setting `AXO_AGY_NATIVE_TERMINAL=1` on a **disposable axod**
+selects the interactive CLI for all AGY sessions on that daemon. Leave it
+unset for the existing ACP adapter. The switch affects the daemon's model
+catalog and restored sessions. A saved selection other than Helium Medium
+blocks launch. Use the same OS user and signed-in AGY profile as the
+intended client, with a matching, enabled HTTP `axo` entry in `agy mcp list`.
+The owner handles workspace trust in the terminal.
+
+A new session uses ACP to allocate the conversation. Axo closes the
+connection, binds the ID in the store, then starts one `agy --no-server`
+process on the ordinary Axo PTY with explicit model and effort. On restart
+the process resumes that ID. The pane holds the transcript writer lock.
+Use `axo attach <session-id>` from a terminal on the same daemon to see
+the actual AGY interface. Direct keyboard input and managed text prompts
+share the conversation. No shared AGY server or separate ACP writer runs
+alongside the pane.
+
+- The [status line](https://antigravity.google/docs/cli/statusline/) must
+  identify the idle conversation and Helium Medium before the first managed
+  paste. A matching `PreInvocation` writes the durable command and user
+  message before dispatch acknowledgement. Queued follow-ups wait for idle.
+  The current Axo role is injected when the brief changes.
+- A fully idle `Stop` and matching provider transcript establish a final text
+  reply. On cancellation Axo waits for the provider outcome. Missing or
+  ambiguous evidence never triggers automatic replay. The reader accepts
+  a conservative subset of provider records. Unknown steps, including
+  unrecognized tool output, can leave the result indeterminate.
+- A private `--add-dir` supplies [hooks](https://antigravity.google/docs/hooks/?tab=cli).
+  The `axod agy-hook` subprocess forwards one bounded event to the owning pane.
+  An eligible `call_mcp_tool` for Axo can open one ordinary Axo confirmation.
+  Only a current, explicit acceptance answers that request with
+  `auto_approve`. Other servers use AGY's policy. AGY can ignore missing
+  or broken hooks, so this bridge cannot enforce a universal approval policy.
+- Steering typed directly in the terminal may add inputs to the active turn.
+  Independent side questions stay local. The managed API continues to
+  advertise the existing delivery modes. Remote steering, branches, image
+  input and live phone delivery have no new guarantees here.
+
+The scripted tests use a real PTY and isolated storage. The RPC tests
+exercise the actual helper binary with a private socket. Neither calls a
+model. Build the local fixture binaries before running the tests.
+
+```sh
+cargo build -p axo-agent -p axod --bins
+cargo test -p axo-server --lib -- agents::agy::terminal::
+cargo test -p axo-agent --lib -- antigravity::terminal::
+cargo test -p axod --test rpc -- agy_hook
+```
+
+A local rehearsal with a scripted provider exercised the worktree's
+`axo attach`, daemon and hook helper together. Both a graceful restart and
+abrupt daemon loss during a prompt preserved the conversation. The next
+prompt ran once without replaying the interrupted input. A pending question
+survived repeated idle reports and was withdrawn when its helper exited.
+
+Before switching a coordinator, verify that the installed CLI loads the
+private hooks and emits matching callbacks in a disposable conversation.
+Check keyboard and managed replies, steering, cancellation, a declined
+Axo request, restart and a subsequent turn on the same ID. Confirm the
+model in the provider transcript. Separately verify that a phone can
+resolve a real question and that the final reply survives tool records.
+
+## ACP adapter
 
 Unix-only prototype in `axo_agent::antigravity`. Call `discover(home)` (absolute
 `AXO_AGY_EXECUTABLE`, PATH, installer and system paths), then `Installed::probe`
 for initialize-only capabilities. The provisional version gate accepts 1.x
 from 1.6.1 with matching ACP identity and protocol v1. Only 1.6.1 was probed.
 
-## Managed Axo MCP
+### Managed Axo MCP
 
 Managed launches and reloads consult `agy mcp list` (tested with CLI 1.6.1).
 A disabled or conflicting `axo` entry stops launch. Both `session/new` and

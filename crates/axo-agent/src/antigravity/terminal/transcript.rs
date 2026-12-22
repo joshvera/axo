@@ -1,0 +1,439 @@
+use serde::Deserialize;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path};
+
+const MAX_RECORD: u64 = 1024 * 1024;
+const MAX_TRANSCRIPT: u64 = 64 * MAX_RECORD;
+
+/// Read the provider's existing prefix before launching a restored terminal.
+/// ACP history and interrupted work must not be attributed to the next turn.
+pub(super) fn resume(conversation: &str, persisted: Option<u64>) -> io::Result<Option<u64>> {
+    let home = home()?;
+    let path = location(&home, conversation);
+    let file = match open_transcript(&home, &path, conversation) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && persisted.is_none() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut found = persisted.is_none();
+    let end = scan(file, |step| {
+        found |= Some(step.step_index) == persisted;
+        Ok(())
+    })?;
+    if !found {
+        return Err(invalid("lost prior transcript position"));
+    }
+    Ok(end)
+}
+
+pub(super) fn settle(
+    path: &Path,
+    conversation: &str,
+    inputs: &[String],
+    after: Option<u64>,
+    completed: bool,
+) -> io::Result<(u64, Option<String>)> {
+    let file = open_transcript(&home()?, path, conversation)?;
+    let mut turn = Exchange::new(inputs, after, completed);
+    let end = scan(file, |step| turn.observe(step))?;
+    turn.finish(end)
+}
+
+fn home() -> io::Result<std::path::PathBuf> {
+    std::env::home_dir().ok_or_else(|| io::Error::other("missing home directory"))
+}
+
+fn location(home: &Path, conversation: &str) -> std::path::PathBuf {
+    home.join(".gemini/antigravity-cli/brain")
+        .join(conversation)
+        .join(".system_generated/logs/transcript.jsonl")
+}
+
+fn scan(file: File, observe: impl FnMut(Step) -> io::Result<()>) -> io::Result<Option<u64>> {
+    let len = file.metadata()?.len();
+    if len > MAX_TRANSCRIPT {
+        return Err(invalid("oversized transcript"));
+    }
+    let mut snapshot = (&file).take(len);
+    let result = steps(BufReader::new(&mut snapshot), observe)?;
+    if snapshot.limit() != 0 || file.metadata()?.len() != len {
+        return Err(invalid("transcript changed during observation"));
+    }
+    Ok(result)
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn open_transcript(home: &Path, path: &Path, conversation: &str) -> io::Result<File> {
+    if !home.is_absolute() || !axo_protocol::is_uuid(conversation) {
+        return Err(invalid("invalid transcript location"));
+    }
+    let expected = location(home, conversation);
+    if path.as_os_str() != expected.as_os_str() {
+        return Err(invalid("unexpected conversation transcript"));
+    }
+
+    // Pin each directory as we descend so a concurrent rename cannot
+    // substitute a symlink between validation and open.
+    let mut file = File::open("/")?;
+    let mut parts = expected.components().skip(1).peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(invalid("invalid transcript path component"));
+        };
+        let name = CString::new(name.as_bytes())?;
+        let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        if parts.peek().is_some() {
+            flags |= libc::O_DIRECTORY;
+        }
+        // SAFETY: file and the NUL-terminated name remain live for the call.
+        let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a fresh descriptor owned by this function.
+        file = unsafe { File::from_raw_fd(fd) };
+    }
+    if !file.metadata()?.is_file() {
+        return Err(invalid("expected regular transcript file"));
+    }
+    Ok(file)
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize, Clone))]
+struct Step {
+    step_index: u64,
+    #[serde(rename = "type")]
+    kind: String,
+    status: String,
+    source: Option<String>,
+    content: Option<String>,
+    model: Option<String>,
+}
+
+fn steps(
+    mut reader: impl BufRead,
+    mut observe: impl FnMut(Step) -> io::Result<()>,
+) -> io::Result<Option<u64>> {
+    let mut line = Vec::new();
+    let mut previous = None;
+    loop {
+        line.clear();
+        if reader
+            .by_ref()
+            .take(MAX_RECORD + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.len() as u64 > MAX_RECORD || line.last() != Some(&b'\n') {
+            return Err(invalid("oversized or incomplete transcript record"));
+        }
+        let step: Step =
+            serde_json::from_slice(&line).map_err(|_| invalid("invalid transcript record"))?;
+        let index = step.step_index;
+        if previous.is_some_and(|last| index <= last) {
+            return Err(invalid("unordered transcript"));
+        }
+        previous = Some(index);
+        observe(step)?;
+    }
+    Ok(previous)
+}
+
+/// Validate the complete sequence of observed inputs, including direct in-turn
+/// steering. A planner response preceding the last input cannot answer it.
+struct Exchange<'a> {
+    inputs: std::slice::Iter<'a, String>,
+    after: Option<u64>,
+    matched: bool,
+    completed: bool,
+    answer: Option<String>,
+}
+
+impl<'a> Exchange<'a> {
+    fn new(inputs: &'a [String], after: Option<u64>, completed: bool) -> Self {
+        Self {
+            inputs: inputs.iter(),
+            after,
+            matched: false,
+            completed,
+            answer: None,
+        }
+    }
+
+    fn observe(&mut self, step: Step) -> io::Result<()> {
+        if let Some(cursor) = self.after {
+            if step.step_index == cursor {
+                self.after = None;
+            } else if step.step_index > cursor {
+                return Err(invalid("missing previous transcript step"));
+            }
+            return Ok(());
+        }
+        if step.status != "DONE" {
+            return Err(invalid("unfinished transcript step"));
+        }
+        match step.kind.as_str() {
+            "SYSTEM_MESSAGE" => {}
+            "USER_INPUT" if step.source.as_deref() == Some("USER_EXPLICIT") => {
+                let expected = self
+                    .inputs
+                    .next()
+                    .ok_or_else(|| invalid("unexpected user input"))?;
+                let request = step
+                    .content
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("<USER_REQUEST>\n"))
+                    .and_then(|s| s.strip_suffix("\n</USER_REQUEST>"));
+                if expected.trim().is_empty() || request != Some(expected.as_str()) {
+                    return Err(invalid("unexpected user input"));
+                }
+                self.matched = true;
+                self.answer = None;
+            }
+            "PLANNER_RESPONSE"
+                if self.matched
+                    && step.source.as_deref() == Some("MODEL")
+                    && step.model.as_deref() == Some(crate::antigravity::terminal::CLI_MODEL) =>
+            {
+                let content = step
+                    .content
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid("empty planner response"))?;
+                self.answer = Some(content);
+            }
+            "ERROR_MESSAGE" if self.matched && !self.completed => self.answer = None,
+            _ => return Err(invalid("unexpected transcript step")),
+        }
+        Ok(())
+    }
+
+    fn finish(self, end: Option<u64>) -> io::Result<(u64, Option<String>)> {
+        if !self.matched || self.inputs.len() != 0 || (self.completed && self.answer.is_none()) {
+            return Err(invalid("incomplete or unconfirmed exchange"));
+        }
+        Ok((
+            end.ok_or_else(|| invalid("missing transcript"))?,
+            if self.completed { self.answer } else { None },
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    fn exchange(
+        reader: impl BufRead,
+        input: &str,
+        after: Option<u64>,
+    ) -> io::Result<(u64, String)> {
+        let inputs = [input.to_owned()];
+        let mut turn = Exchange::new(&inputs, after, true);
+        let end = steps(reader, |step| turn.observe(step))?;
+        let (index, text) = turn.finish(end)?;
+        Ok((index, text.unwrap()))
+    }
+
+    fn read_reply(file: File, input: &str, after: Option<u64>) -> io::Result<(u64, String)> {
+        let inputs = [input.to_owned()];
+        let mut turn = Exchange::new(&inputs, after, true);
+        let end = scan(file, |step| turn.observe(step))?;
+        let (index, text) = turn.finish(end)?;
+        Ok((index, text.unwrap()))
+    }
+
+    fn user(index: u64, text: &str) -> Step {
+        Step {
+            step_index: index,
+            kind: "USER_INPUT".into(),
+            status: "DONE".into(),
+            source: Some("USER_EXPLICIT".into()),
+            content: Some(format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>")),
+            model: None,
+        }
+    }
+
+    fn planner(index: u64, text: &str) -> Step {
+        Step {
+            step_index: index,
+            kind: "PLANNER_RESPONSE".into(),
+            status: "DONE".into(),
+            source: Some("MODEL".into()),
+            content: Some(text.into()),
+            model: Some("gemini-helium-medium".into()),
+        }
+    }
+
+    fn records(steps: &[Step]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for step in steps {
+            serde_json::to_writer(&mut bytes, step).unwrap();
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+
+    #[test]
+    fn returns_last_planner_verbatim_and_advances_past_repeated_prompt() {
+        let input = " first\nsecond ";
+        let system = Step {
+            kind: "SYSTEM_MESSAGE".into(),
+            source: Some("SYSTEM".into()),
+            ..user(2, "context")
+        };
+        let mut bytes = records(&[
+            user(0, input),
+            planner(1, "working"),
+            system,
+            planner(3, "KITE 43\n"),
+        ]);
+        assert_eq!(
+            exchange(&bytes[..], input, None).unwrap(),
+            (3, "KITE 43\n".into())
+        );
+        assert!(exchange(&bytes[..], input.trim(), None).is_err());
+        assert!(exchange(&bytes[..], input, Some(3)).is_err());
+        bytes.extend(records(&[user(4, input), planner(5, "next")]));
+        assert!(exchange(&bytes[..], input, None).is_err());
+        assert_eq!(
+            exchange(&bytes[..], input, Some(3)).unwrap(),
+            (5, "next".into())
+        );
+    }
+
+    #[test]
+    fn rejects_unmatched_or_ambiguous_turns_and_invalid_cursors() {
+        for steps in [
+            vec![],
+            vec![user(0, "a")],
+            vec![planner(1, "orphan")],
+            vec![user(0, "abc"), planner(1, "answer")],
+            vec![user(0, "a"), user(1, "wrong"), planner(2, "answer")],
+            vec![user(0, "wrong"), user(1, "a"), planner(2, "answer")],
+            vec![user(0, "a"), planner(1, "answer"), user(2, "a")],
+            vec![user(0, "a"), planner(0, "answer")],
+            vec![user(2, "a"), planner(1, "answer")],
+            vec![
+                Step {
+                    content: Some("a".into()),
+                    ..user(0, "a")
+                },
+                planner(1, "answer"),
+            ],
+        ] {
+            assert!(exchange(&records(&steps)[..], "a", None).is_err());
+        }
+        let bytes = records(&[
+            user(0, "old"),
+            planner(1, "old"),
+            user(3, "a"),
+            planner(4, "new"),
+        ]);
+        for cursor in [0, 2, 3, 4, 5] {
+            assert!(exchange(&bytes[..], "a", Some(cursor)).is_err());
+        }
+    }
+
+    #[test]
+    fn never_falls_back_to_earlier_answer_on_bad_tail() {
+        let mut bytes = records(&[user(0, "a"), planner(1, "earlier")]);
+        let tail = planner(2, "later");
+        for bad in [
+            Step {
+                status: "RUNNING".into(),
+                ..tail.clone()
+            },
+            Step {
+                kind: "ERROR_MESSAGE".into(),
+                ..tail.clone()
+            },
+            Step {
+                source: Some("SYSTEM".into()),
+                ..tail.clone()
+            },
+            Step {
+                model: Some("other".into()),
+                ..tail.clone()
+            },
+            Step {
+                model: None,
+                ..tail.clone()
+            },
+            planner(2, "  "),
+        ] {
+            let mut malformed = bytes.clone();
+            malformed.extend(records(&[bad]));
+            assert!(exchange(&malformed[..], "a", None).is_err());
+        }
+        bytes.pop();
+        assert!(exchange(&bytes[..], "a", None).is_err());
+        bytes.extend_from_slice(b"\n{\n");
+        assert!(exchange(&bytes[..], "a", None).is_err());
+        let oversized = records(&[user(0, "a"), planner(1, &"x".repeat(MAX_RECORD as usize))]);
+        assert!(exchange(&oversized[..], "a", None).is_err());
+    }
+
+    struct Home(PathBuf);
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn opens_only_regular_file_in_exact_conversation_without_links() {
+        let id = axo_protocol::new_uuid_v4().unwrap();
+        let root = std::env::temp_dir().canonicalize().unwrap().join(&id);
+        fs::create_dir(&root).unwrap();
+        let home = Home(root);
+        let logs = home
+            .0
+            .join(".gemini/antigravity-cli/brain")
+            .join(&id)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("transcript.jsonl");
+        fs::write(&path, records(&[user(0, "a"), planner(1, "ok")])).unwrap();
+        let open = || open_transcript(&home.0, &path, &id);
+        assert_eq!(
+            read_reply(open().unwrap(), "a", None).unwrap(),
+            (1, "ok".into())
+        );
+        assert!(open_transcript(&home.0, &path, &axo_protocol::new_uuid_v4().unwrap()).is_err());
+        assert!(open_transcript(&home.0, &path, "..").is_err());
+        assert!(open_transcript(&home.0, &logs.join("../logs/transcript.jsonl"), &id).is_err());
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(MAX_TRANSCRIPT + 1)
+            .unwrap();
+        assert_eq!(
+            read_reply(open().unwrap(), "a", None).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let saved = logs.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink(&saved, &path).unwrap();
+        assert!(open().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, &path).unwrap();
+        let moved = home.0.join("moved");
+        fs::rename(&logs, &moved).unwrap();
+        symlink(moved, &logs).unwrap();
+        assert!(open().is_err());
+    }
+}

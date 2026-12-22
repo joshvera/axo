@@ -613,7 +613,11 @@ impl Session {
         stop_in_background(vec![running]);
         self.shell_activity(shell_id, ShellActivity::Exited);
         if self.pi.as_ref().is_some_and(|pi| pi.shell_id == shell_id) {
-            self.pi_exited().await;
+            if self.row.agent == axo_agent::AgentKind::Agy {
+                self.agy_exited().await;
+            } else {
+                self.pi_exited().await;
+            }
             return;
         }
         self.terminals.remove(&shell_id);

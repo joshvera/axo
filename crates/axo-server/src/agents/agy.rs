@@ -1,4 +1,5 @@
 //! Scripted ACP tests and a separately gated native verification.
+mod terminal;
 mod verify;
 
 use crate::agents::service::{self, CreateParams, PromptParams, SubmissionParams};
@@ -30,16 +31,166 @@ if sys.argv[1:]==["mcp","list"]:
     else:
         print("No MCP servers configured.")
     sys.exit()
-assert sys.argv[1:]==["acp","--stdio","--sandbox","--disable-telemetry"]
 def log(value):
     with open("agy.log","a") as file: print(value,file=file)
+native = os.getenv("AXO_AGY_NATIVE_TERMINAL")=="1"
+conversation="native"
+if native:
+    import uuid
+    conversation=str(uuid.uuid5(uuid.NAMESPACE_URL,os.getcwd()))
+if "--no-server" in sys.argv:
+    from pathlib import Path
+    import socket, tty
+    assert native and os.isatty(0) and "--server" not in sys.argv and "--sandbox" in sys.argv
+    assert "--disable-telemetry" not in sys.argv
+    def arg(name):
+        return sys.argv[sys.argv.index(name)+1]
+    assert arg("-r")==conversation and arg("--model")=="gemini-helium-medium" and arg("--effort")=="medium"
+    hooks=Path(arg("--add-dir"))/".agents/hooks.json"
+    config=json.loads(hooks.read_text())["axo"]
+    settings=json.loads(arg("--settings"))
+    assert settings["queuedMessages"]=="queue"
+    assert settings["statusLine"]["command"].endswith("agy-hook status")
+    for event_name in ("PreInvocation","Stop"):
+        assert config[event_name][0]["command"].endswith("agy-hook "+event_name)
+    assert config["PreToolUse"][0]["hooks"][0]["command"].endswith("agy-hook PreToolUse")
+    assert not Path(".agents/hooks.json").exists()
+    path=Path.home()/".gemini/antigravity-cli/brain"/conversation/".system_generated/logs/transcript.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    def event(**data):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(4)
+            s.connect(os.environ["AXO_AGY_SOCKET"])
+            payload=json.dumps(data).encode()
+            s.sendall(len(payload).to_bytes(4,"big")+payload)
+            if (data.get("toolCall") or {}).get("id")=="permission-disconnect" and not Path("withdrawn").exists():
+                with open("gate","rb") as gate:gate.read(1)
+                Path("withdrawn").touch()
+                return None
+            return json.loads(s.makefile().read())
+    def status(state,model="Gemini Helium (Medium)"):
+        event(conversation_id=conversation,agent_state=state,model=dict(id=model,effort="medium"))
+    def step(source,kind,text):
+        idx=len(path.read_text().splitlines()) if path.exists() else 0
+        with path.open("a") as file:
+            print(json.dumps(dict(step_index=idx,source=source,type=kind,content=text,
+                status="DONE",model=arg("--model"))),file=file)
+    import signal
+    def graceful(signum, frame):
+        if Path("hold-exit").exists():
+            Path("retiring").touch()
+            with open("hold-exit","rb") as gate:gate.read(1)
+        log("graceful "+str(os.getpid()))
+        sys.exit()
+    if os.environ.get("AXO_OBSERVE_AGY_EXIT"):
+        signal.signal(signal.SIGTERM,graceful)
+    log("terminal "+conversation)
+    if Path("old-history").exists() and not path.exists():
+        step("USER_EXPLICIT","USER_INPUT","<USER_REQUEST>\nprevious\n</USER_REQUEST>")
+        step("MODEL","PLANNER_RESPONSE","old answer")
+    tty.setraw(0)
+    print("Native AGY pane",flush=True)
+    status("idle","Neon")
+    if Path("hold-bind").exists():
+        with open("hold-bind","rb") as gate:gate.read(1)
+    status("idle")
+    buf=b""
+    while True:
+        chunk=os.read(0,4096)
+        if not chunk:sys.exit()
+        buf+=chunk
+        if not buf.endswith(b"\r"):continue
+        name=buf.removeprefix(b"\x1b[200~").removesuffix(b"\x1b[201~\r").decode()
+        buf=b""
+        log(name)
+        status("working")
+        data=dict(conversationId=conversation,transcriptPath=str(path),lastUserInput=name,modelName=arg("--model"))
+        if name=="switched":
+            decision=event(hookEventName="PreInvocation",**dict(data,conversationId="another"))
+            log("blocked" if decision.get("terminationBehavior")=="terminate" else "ran on another conversation")
+            sys.exit()
+        step("USER_EXPLICIT","USER_INPUT","<USER_REQUEST>\n"+name+"\n</USER_REQUEST>")
+        response=event(hookEventName="PreInvocation",**data)
+        if name=="first":
+            assert "Current Axo role: None" in response["injectSteps"][0]["systemMessage"]["systemMessage"]
+        if name=="member":
+            brief=response["injectSteps"][0]["systemMessage"]["systemMessage"]
+            assert "role: Member" in brief and "editable sentinel" not in brief
+        if name=="lost":sys.exit()
+        if name=="aborted":
+            event(hookEventName="Stop",terminationReason="USER_CANCELED",fullyIdle=True,**data)
+            status("idle")
+            log("cancel settled")
+            continue
+        if name=="lost-stop":
+            step("MODEL","PLANNER_RESPONSE","unconfirmed")
+            status("idle")
+            continue
+        if name in ("continuing-invocation","continuing-status"):
+            if name=="continuing-status":
+                status("idle")
+                status("working")
+            else:
+                event(hookEventName="Stop",terminationReason="NO_TOOL_CALL",fullyIdle=False,**data)
+                event(hookEventName="PreInvocation",invocationNum=1,**data)
+            log("continuing")
+            with open("gate","rb") as gate:gate.read(1)
+        if name in ("cancel-race","cancel-ignored"):
+            assert os.read(0,1)==b"\x03"
+            if name=="cancel-ignored":
+                status("working")
+                continue
+        if name=="steering":
+            step("MODEL","PLANNER_RESPONSE","intermediate")
+            data["lastUserInput"]="new direction"
+            step("USER_EXPLICIT","USER_INPUT","<USER_REQUEST>\nnew direction\n</USER_REQUEST>")
+            event(hookEventName="PreInvocation",invocationNum=1,**data)
+            name="new direction"
+        if name.startswith("permission-"):
+            case=name.removeprefix("permission-")
+            call=dict(id=name,name="call_mcp_tool",args=dict(ServerName="axo",
+                ToolName="projects_get",Arguments=dict(projectId="test-project")))
+            if case=="foreign":call["args"]["ServerName"]="other"
+            if case=="malformed":del call["id"]
+            if case=="no-server":del call["args"]["ServerName"]
+            if case=="invalid-server":call["args"]["ServerName"]=1
+            if case=="no-args":del call["args"]
+            if case=="no-call":call=None
+            if case=="wrong":data["conversationId"]="another"
+            if case=="after-idle":status("idle")
+            decision=event(hookEventName="PreToolUse",toolCall=call,**data)
+            if case=="disconnect":
+                assert decision is None
+                with open("resume","rb") as gate:gate.read(1)
+                decision=event(hookEventName="PreToolUse",toolCall=call,**data)
+            expected={"accept":"auto_approve","foreign":None}.get(case,"deny")
+            assert decision.get("decision")==expected, decision
+            if case=="accept":
+                assert event(hookEventName="PreToolUse",toolCall=call,**data)["decision"]=="deny"
+            data["conversationId"]=conversation
+            if case=="restart":signal.pause()
+            if case=="stop":
+                assert os.read(0,1)==b"\x03"
+                event(hookEventName="Stop",terminationReason="USER_CANCELED",fullyIdle=True,**data)
+                status("idle")
+                continue
+        if name=="first" and os.path.exists("gate"):
+            with open("gate","rb") as gate:gate.read(1)
+        step("MODEL","PLANNER_RESPONSE","answer "+name)
+        event(hookEventName="Stop",terminationReason="NO_TOOL_CALL",fullyIdle=True,**data)
+        status("idle")
+expected=["acp","--stdio","--sandbox","--disable-telemetry"]
+if os.path.exists("catalog"):expected.append("--include-default-customizations=false")
+assert sys.argv[1:]==expected
 def send(**values):
     print(json.dumps(dict(jsonrpc="2.0",**values)),flush=True)
 def reply(**values):
     send(id=req["id"],result=values)
 model,level="neon","high"
 def options():
-    return [dict(id="model",currentValue=model,options=[dict(value="neon"),dict(value="gemini-helium")]),
+    models=[dict(value="neon")]
+    if not os.path.exists("no-helium"):models.append(dict(value="gemini-helium"))
+    return [dict(id="model",currentValue=model,options=models),
             dict(id="thought_level",currentValue=level,options=[dict(value="medium"),dict(value="high")])]
 for line in sys.stdin:
     req=json.loads(line)
@@ -54,12 +205,16 @@ for line in sys.stdin:
             log("access denied")
             send(id=req["id"],error=dict(code=-32000,message="Authentication required"))
             continue
+        if os.path.exists("catalog"):
+            assert not p["mcpServers"]
+            reply(sessionId=conversation,configOptions=options())
+            continue
         if not p["mcpServers"]: log("missing axo registration")
         assert p["mcpServers"]==[dict(type="http",name="axo",url="http://127.0.0.1:9/mcp",headers=[])]
         with open("inventory-context") as context:
             assert context.read()==os.environ["AXO_SESSION_CONTEXT"]
         log(m)
-        if m=="session/new":reply(sessionId="native",configOptions=options())
+        if m=="session/new":reply(sessionId=conversation,configOptions=options())
         else:
             assert p["sessionId"]=="native"
             model,level="gemini-helium",("high" if os.path.exists("drift") else "medium")
@@ -168,18 +323,37 @@ fn scripted_peer(test: &str) -> bool {
         let peer = root.join("agy");
         fs::write(&peer, PEER).unwrap();
         fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let native = test.starts_with("terminal::");
+        if native {
+            // Isolate the provider transcript and avoid per-user interpreter shims.
+            command.env("HOME", root.canonicalize().unwrap());
+            if test.contains("_sleep_") || test.contains("_restart_") {
+                command.env("AXO_OBSERVE_AGY_EXIT", "1");
+            }
+            if std::path::Path::new("/usr/bin/python3").exists() {
+                command.env("PATH", "/usr/bin:/bin");
+            }
+        }
+        let status = command
             .env("AXO_TEST_AGY_WORKER", "1")
+            .env("AXO_AGY_NATIVE_TERMINAL", if native { "1" } else { "0" })
             .env("AXO_AGY_EXECUTABLE", &peer)
             .args(["--exact", &format!("agents::agy::{test}"), "--nocapture"])
             .status()
             .unwrap();
+        let ran = root.join("test-started").exists();
         fs::remove_dir_all(root).unwrap();
-        assert!(status.success());
+        assert!(
+            status.success() && ran,
+            "scripted test did not complete: {test}"
+        );
         return false;
     }
     let peer = std::env::var_os("AXO_AGY_EXECUTABLE").unwrap();
-    assert_eq!(fs::read_to_string(peer).unwrap(), PEER);
+    let peer = std::path::PathBuf::from(peer);
+    assert_eq!(fs::read_to_string(&peer).unwrap(), PEER);
+    fs::write(peer.with_file_name("test-started"), "").unwrap();
     true
 }
 
@@ -217,6 +391,22 @@ fn create_params(f: &Fixture, target: Option<SessionId>) -> CreateParams {
         thinking_level: None,
         instructions: None,
     }
+}
+
+fn barrier(f: &Fixture, name: &str) -> fs::File {
+    let path = f.directory.join(name);
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -391,19 +581,7 @@ async fn managed_agy_turns() {
     }
     let mut f = Fixture::new().await;
     fs::write(f.directory.join("native-mcp"), "").unwrap();
-    let gate = f.directory.join("gate");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&gate)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut writer = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&gate)
-        .unwrap();
+    let mut writer = barrier(&f, "gate");
     let mut params = create_params(&f, None);
     params.model = Some("antigravity/gemini-helium".into());
     params.thinking_level = Some(ThinkingLevel::Medium);

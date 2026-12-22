@@ -143,6 +143,96 @@ fn unique_test_directory(tag: &str) -> std::path::PathBuf {
     std::path::PathBuf::from("/tmp").join(format!("{tag}-{}-{index}-{nanos}", std::process::id()))
 }
 
+fn agy_callback(socket: &std::path::Path, kind: &str, input: &[u8]) -> Value {
+    let mut helper = Command::new(axod_binary())
+        .args(["agy-hook", kind])
+        .env("AXO_AGY_SOCKET", socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = helper.stdin.take().unwrap();
+    stdin.write_all(input).unwrap();
+    drop(stdin);
+    let output = helper.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{kind} callback failed without a decision"
+    );
+    assert!(output.stderr.is_empty());
+    let result = String::from_utf8(output.stdout).unwrap();
+    assert!(!result.contains("private-data"));
+    if result.is_empty() {
+        return Value::Null;
+    }
+    serde_json::from_str(&result).unwrap()
+}
+
+#[test]
+fn agy_hook_rejects_invalid_or_undeliverable_policy_requests() {
+    let missing = unique_test_directory("no-agy");
+    for input in [
+        br#"{"hookEventName":"PreToolUse","private-data":"unfinished"#.to_vec(),
+        vec![b'x'; 1024 * 1024 + 1],
+        br#"{"hookEventName":"PreToolUse","note":"private-data"}"#.to_vec(),
+        br#"{"hookEventName":"Stop"}"#.to_vec(),
+    ] {
+        assert_eq!(
+            agy_callback(&missing, "PreToolUse", &input)["decision"],
+            "deny"
+        );
+    }
+    for input in [
+        b"invalid".as_slice(),
+        br#"{"hookEventName":"PreInvocation"}"#,
+    ] {
+        assert_eq!(
+            agy_callback(&missing, "PreInvocation", input)["terminationBehavior"],
+            "terminate"
+        );
+    }
+    assert_eq!(
+        agy_callback(&missing, "status", br#"{"account":"private-data"}"#),
+        Value::Null
+    );
+}
+
+#[test]
+fn agy_hook_binds_one_decision_to_the_open_callback() {
+    use std::os::unix::net::UnixListener;
+    let path = unique_test_directory("agy-helper");
+    let listener = UnixListener::bind(&path).unwrap();
+    let request = br#"{"hookEventName":"PreToolUse","note":"private-data"}"#;
+    let sender = thread::spawn(move || {
+        for reply in [
+            br#"{"decision":"auto_approve"}"#.as_slice(),
+            b"",
+            b"invalid",
+            b"null",
+            br#"{"decision":"unknown"}"#,
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(READY_WAIT)).unwrap();
+            let mut len = [0; 4];
+            socket.read_exact(&mut len).unwrap();
+            assert_eq!(u32::from_be_bytes(len) as usize, request.len());
+            let mut buf = vec![0; request.len()];
+            socket.read_exact(&mut buf).unwrap();
+            assert_eq!(buf.as_slice(), request);
+            socket.write_all(reply).unwrap();
+        }
+    });
+    for expected in ["auto_approve", "deny", "deny", "deny", "deny"] {
+        assert_eq!(
+            agy_callback(&path, "PreToolUse", request)["decision"],
+            expected
+        );
+    }
+    sender.join().unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
 /// axod with the fake Pi held at its startup gate: it keeps its transcript and never binds its
 /// bridge, and it carries its Session's agent calls and attachments to axod (see
 /// `agent_socket` and `open_shell`).

@@ -6,6 +6,25 @@ use tokio::time::{Duration, Instant};
 
 pub type Ask = Box<dyn Fn(String) -> BoxFuture<'static, ElicitationAction> + Send + Sync>;
 
+/// Never ask about an abbreviated or partially displayed call.
+pub(super) fn question(raw: &Value) -> Option<String> {
+    if raw["ServerName"] != "axo" || !raw["Arguments"].is_object() {
+        return None;
+    }
+    let tool = raw["ToolName"].as_str()?;
+    if tool.is_empty() || !tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let message = format!(
+        "Allow agy to call axo/{tool} once with these arguments?\n{}",
+        raw["Arguments"]
+    );
+    if message.chars().count() > MAX_MESSAGE_CHARS {
+        return None;
+    }
+    Some(message)
+}
+
 pub(super) struct Permission {
     pub id: Value,
     allow: String,
@@ -24,24 +43,10 @@ impl Permission {
             return None;
         }
         let params = &frame["params"];
-        let raw = &params["toolCall"]["rawInput"];
-        if params["sessionId"] != session
-            || raw["ServerName"] != "axo"
-            || !raw["Arguments"].is_object()
-        {
+        if params["sessionId"] != session {
             return None;
         }
-        let tool = raw["ToolName"].as_str()?;
-        if tool.is_empty() || !tool.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return None;
-        }
-        let message = format!(
-            "Allow agy to call axo/{tool} once with these arguments?\n{}",
-            raw["Arguments"]
-        );
-        if message.chars().count() > MAX_MESSAGE_CHARS {
-            return None;
-        }
+        let message = question(&params["toolCall"]["rawInput"])?;
         let mut allow = None;
         let mut reject = None;
         for option in params["options"].as_array()? {

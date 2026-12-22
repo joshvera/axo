@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 
+mod agy_hook;
+
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 /// How often a running axod checks its logs' size: axod runs for weeks (RFD0023).
 const LOG_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -45,6 +47,18 @@ impl From<HostCredentialsArg> for axo_server::HostCredentialStorage {
 }
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("agy-hook")) {
+        let kind = args.next();
+        if kind
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_none_or(|name| agy_hook::run(name).is_err())
+        {
+            std::process::exit(1);
+        }
+        return;
+    }
     let version = format!(
         "{} (build {})",
         env!("CARGO_PKG_VERSION"),
