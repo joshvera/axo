@@ -17,6 +17,14 @@ pub enum PaneRole {
     Terminal,
 }
 
+/// Whether an open Session currently has a live Rex block attached (RFD0102 Model 2).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttachmentState {
+    Attached,
+    Detached,
+}
+
 /// A session's state as shown in the sidebar.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +148,21 @@ pub struct SessionRecord {
     /// The agent the Session runs (RFD0072); left out for Pi, so a Pi Session reads as before.
     #[serde(default, skip_serializing_if = "crate::agent::AgentKind::is_pi")]
     pub agent: crate::agent::AgentKind,
+    /// Model 2 Rex attachment state (RFD0102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentState>,
+    /// Live Rex block currently hosting this Session, when attached (RFD0102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_block_id: Option<String>,
+    /// Rex session holding (or last holding) this Session's tab (RFD0102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_session_id: Option<String>,
+    /// Human label of the Rex session holding (or last holding) this Session (RFD0102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_session_label: Option<String>,
+    /// Live Rex window (tab) containing `rex_block_id`, when attached (RFD0102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_window_id: Option<String>,
 }
 
 /// What a Session's Pi runs, as pi-axo publishes it in `pi.state` (RFD0033).
@@ -216,7 +239,7 @@ pub struct PiModelInfo {
 
 impl SessionRecord {
     pub fn has_agent(&self) -> bool {
-        self.shells.iter().any(|shell| shell.role == PaneRole::Pi)
+        self.shells.iter().any(|shell| shell.role == PaneRole::Pi) || self.attachment.is_some()
     }
 
     fn terminal_shell_ids(&self) -> impl Iterator<Item = ShellId> + '_ {
@@ -255,6 +278,9 @@ pub struct RemoteSessionSnapshot {
     /// What the Session's Pi runs, once it has said (RFD0033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi: Option<PiRuntime>,
+    /// Model 2 Rex attachment state (RFD0102): `attached` or `detached`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentState>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -288,6 +314,7 @@ impl RemoteSessionSnapshot {
             last_message_at: record.last_message_at,
             created_at: (record.created_at > 0).then_some(record.created_at),
             pi: record.pi.clone(),
+            attachment: record.attachment,
         }
     }
 }
@@ -412,6 +439,11 @@ mod tests {
             layout: Some(Layout::single(ShellId::new(12).unwrap())),
             pi: None,
             agent: Default::default(),
+            attachment: None,
+            rex_block_id: None,
+            rex_session_id: None,
+            rex_session_label: None,
+            rex_window_id: None,
         };
         let remote = RemoteSessionSnapshot::from_record(&record, "host", "now");
         let wire = serde_json::to_value(&remote).unwrap();
@@ -473,6 +505,11 @@ mod tests {
             layout: None,
             pi: None,
             agent: Default::default(),
+            attachment: None,
+            rex_block_id: None,
+            rex_session_id: None,
+            rex_session_label: None,
+            rex_window_id: None,
         };
         assert_eq!(
             RemoteSessionSnapshot::from_record(&record, "h", "t").name,

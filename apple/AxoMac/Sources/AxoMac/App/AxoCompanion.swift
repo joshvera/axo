@@ -31,8 +31,13 @@ final class AxoCompanion {
     }
     QuickOpen.shared.install(sessions: sessions)
     SpotlightSessions.sessions = sessions
+    if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+      HarnessHookInstaller.installDefaultsIfNeeded()
+    }
     observations = [
-      ObservationLoop.observe({ sessions.sessions }) { SpotlightSessions.shared.update($0) },
+      ObservationLoop.observe({ sessions.sessions }) { list in
+        SpotlightSessions.shared.update(list)
+      },
       ObservationLoop.observe(daemonIsRunning) { [weak self] connected in
         guard let self else { return }
         if connected {

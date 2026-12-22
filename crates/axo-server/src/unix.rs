@@ -31,6 +31,7 @@ mod peers;
 pub mod permissions;
 mod relay_host;
 mod remote;
+mod rex;
 #[cfg(test)]
 mod scenarios;
 mod session;
@@ -399,6 +400,7 @@ fn open_core(
         lifeline: axo_agent::Lifeline::new()?,
         askpass: askpass::Askpass::prepare(&server_directory),
     }));
+    rex::start_event_loop(Arc::clone(&core));
     Ok((core, previous_stop))
 }
 

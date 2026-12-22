@@ -13,6 +13,8 @@ struct GeneralSettingsView: View {
     Form {
       CLICommandSettingsSection(installation: CLICommandInstallation.shared)
 
+      HarnessHooksSettingsSection()
+
       AppUpdateSettingsSection(automatic: upgrades.automatic, canCheck: upgrades.phase == .idle,
         setEnabled: upgrades.setAutomaticUpdates, check: { upgrades.checkForUpdates() })
 
@@ -62,7 +64,7 @@ struct GeneralSettingsView: View {
           ) {
             Button("Restart axod", role: .destructive) { daemon.restartDaemon() }
           } message: {
-            Text("Restarting stops every running shell and Pi process. Pi conversation histories are preserved.")
+            Text("Restarting reconnects axod. Your Rex tabs and running agents keep running.")
           }
           Button("Enable axod") {
             daemon.enableDaemon()

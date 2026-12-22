@@ -34,6 +34,7 @@ export const CODING_AGENTS: readonly { agent: CodingAgent; label: string }[] = [
   { agent: "codex", label: "Codex" },
   { agent: "opencode", label: "OpenCode" },
   { agent: "claude-code", label: "Claude Code" },
+  { agent: "agy", label: "Antigravity" },
 ];
 const agentLabels = new Map(CODING_AGENTS.map(({ agent, label }) => [agent, label]));
 

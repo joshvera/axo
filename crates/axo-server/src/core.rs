@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use axo_computer_use::{ComputerHost, ComputerUse};
 use axo_protocol::elicitation::{Asker, InputRequest};
-use axo_protocol::{Event, SessionId, Viewport};
+use axo_protocol::{AttachmentState, Event, SessionId, SessionRecord, SessionStatus, Viewport};
 use axo_questions::{Answer, Questions, QuestionsHost};
 use jsonrpc_core::Error as RpcError;
 use tokio::sync::{Notify, watch};
@@ -70,6 +70,10 @@ pub(crate) struct Core {
     pub(crate) peers: Peers,
     /// Codex's and OpenCode's servers, which their Sessions' tools run under (RFD0072, RFD0073).
     pub(crate) agent_servers: Arc<crate::callers::AgentServers>,
+    /// Live Rex blocks bound to open Sessions, indexed by root child PID (RFD0102, RFD0073).
+    pub(crate) rex_blocks: Arc<crate::callers::RexBlocks>,
+    /// Rex runtime controller: events, reconciliation, spawn/focus/send/close, hooks (RFD0102).
+    pub(crate) rex: Arc<crate::rex::RexRuntime>,
     /// What agents here are asking the person (RFD0029).
     pub(crate) questions: Arc<Questions>,
     /// Computer use here (RFD0028).
@@ -149,6 +153,8 @@ impl Core {
             workspace_states: WorkspaceStates::default(),
             peers: Peers::default(),
             agent_servers: Arc::default(),
+            rex_blocks: Arc::default(),
+            rex: Arc::default(),
             questions: Arc::default(),
             computer,
             assets: Arc::default(),
@@ -194,6 +200,97 @@ impl Core {
         self.questions
             .ask_with(self, session_id, message, asked_by, input, timeout)
             .await
+    }
+
+    /// Updates a Session's live Rex attachment state in the catalog and broadcasts it.
+    pub(crate) fn publish_rex_attachment_change(
+        &self,
+        session_id: SessionId,
+        attachment: AttachmentState,
+        rex_block_id: Option<String>,
+        rex_window_id: Option<String>,
+    ) {
+        if let Some(session) = self.catalog.update_record(session_id, |record| {
+            record.attachment = Some(attachment);
+            record.rex_block_id = rex_block_id;
+            record.rex_window_id = rex_window_id;
+        }) {
+            self.events
+                .publish(Event::SessionSnapshot { session: Box::new(session) });
+        }
+    }
+
+    /// Updates a Rex-native Session's live activity status in the catalog and broadcasts it.
+    pub(crate) fn publish_rex_status(&self, session_id: SessionId, status: SessionStatus) {
+        if let Some(session) = self.catalog.update_record(session_id, |record| {
+            record.status = status;
+        }) {
+            self.events
+                .publish(Event::SessionSnapshot { session: Box::new(session) });
+        }
+    }
+
+    /// Loads an adopted/rebound Model 2 Session from SQLite into the live catalog and broadcasts it.
+    pub(crate) async fn publish_adopted_session(&self, session_id: SessionId) {
+        let Ok(row) = self
+            .store
+            .call(move |db| axo_store::open_session_row(db, session_id))
+            .await
+        else {
+            return;
+        };
+        let attachment = if row.rex_block_id.is_some() {
+            AttachmentState::Attached
+        } else {
+            AttachmentState::Detached
+        };
+        if let Some(existing) = self.catalog.update_record(session_id, |record| {
+            record.attachment = Some(attachment);
+            record.rex_block_id = row.rex_block_id.clone();
+            record.rex_session_id = row.rex_session_id.clone();
+            record.rex_session_label = row.rex_session_label.clone();
+            record.rex_window_id = row.rex_window_id.clone();
+            if record.pi_session_file.is_none() {
+                record.pi_session_file = row.pi_session_file.clone();
+            }
+        }) {
+            self.events.publish(Event::SessionSnapshot {
+                session: Box::new(existing),
+            });
+            return;
+        }
+        let record = SessionRecord {
+            id: session_id,
+            pi_session_file: row.pi_session_file,
+            pi_session_id: row.pi_session_id,
+            name: row.name,
+            manual_name: row.manual_name,
+            emoji: row.emoji,
+            last_message_at: row.last_message_at,
+            created_at: row.created_at,
+            status: SessionStatus::Ready,
+            folder: row.folder,
+            shells: Vec::new(),
+            layout: row.layout,
+            pi: None,
+            agent: row.agent,
+            attachment: Some(attachment),
+            rex_block_id: row.rex_block_id,
+            rex_session_id: row.rex_session_id,
+            rex_session_label: row.rex_session_label,
+            rex_window_id: row.rex_window_id,
+        };
+        let entry = crate::catalog::Entry {
+            record: record.clone(),
+            pi: crate::catalog::PiPhase::Connected,
+            #[cfg(test)]
+            working: false,
+            recoverable: false,
+        };
+        self.catalog.upsert(entry);
+        self.events.publish(Event::SessionSnapshot {
+            session: Box::new(record),
+        });
     }
 }
 

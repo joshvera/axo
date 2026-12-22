@@ -13,6 +13,7 @@ axo-managed-agents.workspace = true
 axo-protocol.workspace = true
 axo-questions.workspace = true
 axo-relay.workspace = true
+axo-rex.workspace = true
 axo-seal.workspace = true
 axo-store.workspace = true
 jsonrpc-core.workspace = true

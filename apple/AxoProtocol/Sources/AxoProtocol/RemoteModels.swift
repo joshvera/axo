@@ -50,6 +50,7 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
   public let status: RemoteSessionStatus?
   public let hasAgent: Bool?
   public let agent: CodingAgent?
+  public let attachment: AttachmentState?
   public let shells: [RemoteShell]
   public let layout: SessionLayout?
   /// When this snapshot was sent, not when the Session was last active.
@@ -72,6 +73,7 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
   public init(
     hostId: UUID, sessionId: SessionID, folderName: String? = nil,
     name: String? = nil, emoji: String? = nil, status: RemoteSessionStatus? = nil, hasAgent: Bool? = nil, agent: CodingAgent? = nil,
+    attachment: AttachmentState? = nil,
     shells: [RemoteShell] = [], layout: SessionLayout? = nil, updatedAt: String = "",
     lastMessageAt: Int64? = nil, createdAt: Int64? = nil, workspaceState: WorkspaceState? = nil,
     pi: PiRuntime? = nil, epoch: Int64? = nil, head: Int64? = nil
@@ -84,6 +86,7 @@ public struct RemoteSession: Decodable, Equatable, Sendable {
     self.status = status
     self.hasAgent = hasAgent
     self.agent = agent
+    self.attachment = attachment
     self.shells = shells
     self.layout = layout
     self.updatedAt = updatedAt

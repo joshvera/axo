@@ -140,6 +140,7 @@ fn harness_id(agent: axo_protocol::agent::AgentKind) -> ManagedId {
         axo_protocol::agent::AgentKind::Codex => "codex",
         axo_protocol::agent::AgentKind::OpenCode => "opencode",
         axo_protocol::agent::AgentKind::ClaudeCode => "claude-code",
+        axo_protocol::agent::AgentKind::Agy => "agy",
     };
     ManagedId::parse(raw).expect("static harness id is valid")
 }

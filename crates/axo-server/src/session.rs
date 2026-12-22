@@ -447,6 +447,15 @@ impl Session {
             layout: row.layout.clone(),
             pi: self.pi.as_ref().and_then(|pi| pi.controls.runtime.clone()),
             agent: row.agent,
+            attachment: Some(if row.rex_block_id.is_some() {
+                axo_protocol::AttachmentState::Attached
+            } else {
+                axo_protocol::AttachmentState::Detached
+            }),
+            rex_block_id: row.rex_block_id.clone(),
+            rex_session_id: row.rex_session_id.clone(),
+            rex_session_label: row.rex_session_label.clone(),
+            rex_window_id: row.rex_window_id.clone(),
         }
     }
 

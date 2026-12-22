@@ -567,6 +567,11 @@ fn record(core: &Core, views: &Views, listed: &Listed<'_>) -> PeerSession {
             layout: None,
             pi: None,
             agent: Default::default(),
+            attachment: None,
+            rex_block_id: None,
+            rex_session_id: None,
+            rex_session_label: None,
+            rex_window_id: None,
         },
     }
 }

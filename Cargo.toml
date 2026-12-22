@@ -14,6 +14,7 @@ members = [
     "crates/axo-pty",
     "crates/axo-questions",
     "crates/axo-relay",
+    "crates/axo-rex",
     "crates/axo-seal",
     "crates/axo-server",
     "crates/axo-signin",
@@ -37,6 +38,7 @@ default-members = [
     "crates/axo-pty",
     "crates/axo-questions",
     "crates/axo-relay",
+    "crates/axo-rex",
     "crates/axo-seal",
     "crates/axo-server",
     "crates/axo-signin",
@@ -67,6 +69,7 @@ axo-protocol = { path = "crates/axo-protocol" }
 axo-pty = { path = "crates/axo-pty" }
 axo-questions = { path = "crates/axo-questions" }
 axo-relay = { path = "crates/axo-relay" }
+axo-rex = { path = "crates/axo-rex" }
 axo-seal = { path = "crates/axo-seal" }
 axo-server = { path = "crates/axo-server" }
 axo-signin = { path = "crates/axo-signin" }

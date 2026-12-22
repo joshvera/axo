@@ -94,7 +94,10 @@ pub mod method {
     pub const SESSION_FORK_PLAN: &str = "axo.session.fork.plan";
     pub const SESSION_FORK: &str = "axo.session.fork";
     pub const SESSION_CREATE: &str = "axo.session.create";
+    pub const SESSION_OPEN: &str = "axo.session.open";
+    pub const SESSION_ADOPT: &str = "axo.session.adopt";
     pub const SESSION_CLOSE: &str = "axo.session.close";
+    pub const HOOK_EVENT: &str = "axo.hook.event";
     pub const SESSION_REOPEN: &str = "axo.session.reopen";
     pub const SESSION_RENAME: &str = "axo.session.rename";
     pub const SESSION_PI_RESTART_FORCE: &str = "axo.session.pi.restart.force.v2";
@@ -1228,6 +1231,63 @@ pub struct SessionShared {
 #[serde(rename_all = "camelCase")]
 pub struct ConnectRequested {
     pub requested: bool,
+}
+
+/// `axo.session.open` (RFD0102): focus the live Rex block if attached, or spawn a resuming
+/// Rex block in the remembered Rex session if detached.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenSession {
+    pub session_id: SessionId,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSessionResult {
+    pub session: SessionRecord,
+    pub rex_block_id: String,
+    pub spawned: bool,
+}
+
+/// `axo.session.adopt` (RFD0102): register or rebind a harness conversation already running
+/// inside a live Rex block.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdoptSession {
+    pub agent: crate::agent::AgentKind,
+    pub conversation_id: String,
+    pub folder: PathBuf,
+    pub rex_block_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<SessionName>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdoptSessionResult {
+    pub session: SessionRecord,
+    pub created: bool,
+}
+
+/// `axo.hook.event` (RFD0102): stable command-hook event forwarded by `axod hook <harness>`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HookEvent {
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_block_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HookEventResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<serde_json::Value>,
 }
 
 #[cfg(test)]

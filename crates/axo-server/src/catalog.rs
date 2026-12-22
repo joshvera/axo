@@ -114,4 +114,30 @@ impl Catalog {
         self.0
             .send_if_modified(|view| view.sessions.remove(&session_id).is_some());
     }
+
+    /// Inserts or replaces an entry directly (for Model 2 Rex-adopted Sessions).
+    pub(crate) fn upsert(&self, entry: Entry) {
+        self.0.send_if_modified(|view| {
+            view.sessions.insert(entry.record.id, entry);
+            true
+        });
+    }
+
+    /// Mutates a Session's record in place and returns the updated snapshot.
+    pub(crate) fn update_record(
+        &self,
+        session_id: SessionId,
+        mutate: impl FnOnce(&mut SessionRecord),
+    ) -> Option<SessionRecord> {
+        let mut updated = None;
+        self.0.send_if_modified(|view| {
+            let Some(entry) = view.sessions.get_mut(&session_id) else {
+                return false;
+            };
+            mutate(&mut entry.record);
+            updated = Some(entry.record.clone());
+            true
+        });
+        updated
+    }
 }

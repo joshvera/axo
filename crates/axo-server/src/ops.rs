@@ -26,9 +26,34 @@ pub(crate) const TERMINAL_INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5)
 const RESTART_WAIT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn rename(core: &Core, id: SessionId, name: String) -> io::Result<SessionRecord> {
-    handle(core, id)?
-        .call(move |session| Box::pin(session.rename(name)))
-        .await?
+    if let Some(session_handle) = core.registry.get(id) {
+        return session_handle
+            .call(move |session| Box::pin(session.rename(name)))
+            .await?;
+    }
+    if !core.catalog.contains(id) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "session is not open",
+        ));
+    }
+    let parsed = rpc::SessionName::parse(name)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+    let stored_name = parsed.as_str().to_owned();
+    let db_name = stored_name.clone();
+    core.store
+        .call(move |database| axo_store::set_manual_session_name(database, id, &db_name))
+        .await?;
+    let updated = core
+        .catalog
+        .update_record(id, |record| {
+            record.manual_name = Some(stored_name);
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "session is not open"))?;
+    core.events.publish(axo_protocol::Event::SessionSnapshot {
+        session: Box::new(updated.clone()),
+    });
+    Ok(updated)
 }
 
 pub(crate) async fn describe(
@@ -219,6 +244,10 @@ pub(crate) async fn press_key(core: &Core, id: SessionId, key: PiKey) -> io::Res
 
 /// Stops the Session's running run if anything in `stop` belongs to it; whether it did.
 pub(crate) async fn stop_turn(core: &Core, id: SessionId, stop: StopTarget) -> io::Result<bool> {
+    if core.registry.get(id).is_none() && core.catalog.contains(id) {
+        crate::rex::stop_rex_block_turn(core, id).await?;
+        return Ok(true);
+    }
     let link = handle(core, id)?
         .with(|session| session.pi_stop_link())
         .await??;
@@ -229,6 +258,10 @@ pub(crate) async fn stop_turn(core: &Core, id: SessionId, stop: StopTarget) -> i
 
 /// Stops whatever turn is currently running on `id`, leaving queued prompts queued (RFD0101).
 pub(crate) async fn cancel_turn(core: &Core, id: SessionId) -> io::Result<bool> {
+    if core.registry.get(id).is_none() && core.catalog.contains(id) {
+        crate::rex::stop_rex_block_turn(core, id).await?;
+        return Ok(true);
+    }
     let link = handle(core, id)?
         .with(|session| session.pi_stop_link())
         .await??;

@@ -55,6 +55,7 @@ pub const fn override_variable(kind: AgentKind) -> &'static str {
         AgentKind::Codex => "AXO_CODEX_EXECUTABLE",
         AgentKind::OpenCode => "AXO_OPENCODE_EXECUTABLE",
         AgentKind::ClaudeCode => "AXO_CLAUDE_CODE_EXECUTABLE",
+        AgentKind::Agy => "AXO_AGY_EXECUTABLE",
     }
 }
 
@@ -65,6 +66,7 @@ pub const fn executable_name(kind: AgentKind) -> &'static str {
         AgentKind::Codex => "codex",
         AgentKind::OpenCode => "opencode",
         AgentKind::ClaudeCode => "claude",
+        AgentKind::Agy => "agy",
     }
 }
 
@@ -75,6 +77,7 @@ fn installer_directories(kind: AgentKind) -> &'static [&'static str] {
         AgentKind::Codex => &[".local/bin", ".bun/bin", ".npm-global/bin", ".cargo/bin"],
         AgentKind::OpenCode => &[".opencode/bin", ".local/bin", ".bun/bin", ".npm-global/bin"],
         AgentKind::ClaudeCode => &[".local/bin", ".claude/local", ".bun/bin", ".npm-global/bin"],
+        AgentKind::Agy => &[".local/bin", ".gemini/bin"],
     }
 }
 
@@ -131,7 +134,7 @@ pub fn minimum_version(kind: AgentKind) -> Option<AgentVersion> {
         })
     };
     match kind {
-        AgentKind::Pi => None,
+        AgentKind::Pi | AgentKind::Agy => None,
         AgentKind::Codex => version(0, 170, 0),
         AgentKind::OpenCode => version(2, 0, 20),
         AgentKind::ClaudeCode => version(2, 1, 0),

@@ -107,19 +107,34 @@ pub(crate) async fn restore(core: &Arc<Core>, previous: Option<DaemonStop>) -> i
         .store
         .call(move |database| {
             let mut open = Vec::new();
+            let mut rex_only = Vec::new();
             for record in axo_store::read_open_sessions(database)? {
+                let row = axo_store::open_session_row(database, record.id).ok();
+                let is_model2 = row.as_ref().is_some_and(|r| {
+                    r.rex_block_id.is_some()
+                        || r.rex_session_id.is_some()
+                        || r.agent_conversation.is_some()
+                });
                 if record.shell_ids.is_empty() {
-                    axo_store::archive_session(database, record.id, "missing_open_pane")?;
+                    if is_model2 {
+                        rex_only.push(record.id);
+                    } else {
+                        axo_store::archive_session(database, record.id, "missing_open_pane")?;
+                    }
                     continue;
                 }
-                let activity = axo_store::open_session_row(database, record.id)
+                let activity = row
                     .map(|row| row.last_message_at.unwrap_or(0).max(row.created_at))
                     .unwrap_or(0);
                 open.push((record, activity));
             }
-            Ok(open)
+            Ok((open, rex_only))
         })
         .await?;
+    let (stored, rex_only) = stored;
+    for session_id in rex_only {
+        core.publish_adopted_session(session_id).await;
+    }
     let interrupted = previous
         .as_ref()
         .map_or(&[][..], |stop| &stop.interrupted[..]);
@@ -254,7 +269,7 @@ pub(crate) async fn latest_in_folder(
         .await?;
     Ok(latest_first
         .into_iter()
-        .filter(|id| core.registry.contains(*id))
+        .filter(|id| core.registry.contains(*id) || core.catalog.contains(*id))
         .find_map(|id| core.catalog.record(id)))
 }
 
@@ -314,6 +329,47 @@ pub(crate) async fn create_in(
         })
         .await
         .map_err(io::Error::other)??;
+    }
+
+    // Model 2 Rex-owned creation (RFD0102): when Rex is available (or for Rex-only harnesses
+    // like `agy`), create the Session without allocating any axod-owned PTY or lifeline and
+    // spawn the harness directly in a Rex block.
+    if agent == axo_agent::AgentKind::Agy
+        || (std::env::var_os("AXO_FORCE_LEGACY_PTY").is_none() && core.rex.client().is_ok())
+    {
+        let conv_id = match agent {
+            axo_agent::AgentKind::Pi => transcript.to_string_lossy().into_owned(),
+            _ => session_uuid.clone(),
+        };
+        let default_name = axo_protocol::folder_name(&folder).unwrap_or_else(|| "Session".into());
+        let folder_for_db = folder.clone();
+        let manual = name.as_ref().map(|n| n.as_str().to_owned());
+        let transcript_for_db = (agent == axo_agent::AgentKind::Pi || has_history)
+            .then(|| transcript.clone());
+        let (adopted_id, _) = core
+            .store
+            .call(move |database| {
+                axo_store::upsert_adopted_session(
+                    database,
+                    &axo_store::AdoptedSession {
+                        agent,
+                        conversation: &conv_id,
+                        folder: &folder_for_db,
+                        name: &default_name,
+                        manual_name: manual.as_deref(),
+                        transcript: transcript_for_db.as_deref(),
+                        attachment: &axo_store::RexAttachment::default(),
+                    },
+                )
+            })
+            .await?;
+        core.publish_adopted_session(adopted_id).await;
+        let opened = crate::rex::open_session_in_rex(core, adopted_id).await?;
+        log::info!(
+            "event=session.created_rex session_id={adopted_id} block_id={}",
+            opened.rex_block_id
+        );
+        return Ok(opened.session);
     }
     let inserted = {
         let (folder, transcript, pane_id) = (folder.clone(), transcript.clone(), pane_id.clone());
@@ -818,9 +874,25 @@ async fn reopen_archived(core: &Arc<Core>, owner: &PiHistoryOwner) -> io::Result
 }
 
 pub(crate) async fn close(core: &Core, session_id: SessionId) -> io::Result<()> {
-    handle(core, session_id)?
-        .call(|session| Box::pin(session.close("explicit_close")))
-        .await
+    crate::rex::close_session_rex_block(core, session_id).await;
+    if let Some(session_handle) = core.registry.get(session_id) {
+        return session_handle
+            .call(|session| Box::pin(session.close("explicit_close")))
+            .await;
+    }
+    if !core.catalog.contains(session_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "session is not open",
+        ));
+    }
+    core.questions.close_session(core, session_id);
+    core.store
+        .call(move |database| axo_store::archive_session(database, session_id, "explicit_close"))
+        .await?;
+    core.catalog.remove(session_id);
+    core.events.publish(Event::SessionRemoved { session_id });
+    Ok(())
 }
 
 /// Attaches live agent + terminal compute to an existing log-only or archived session.
@@ -918,6 +990,32 @@ pub(crate) async fn prompt(
         error
     };
     prompts::check_prompt(&text, &attachments).map_err(refused)?;
+    // Model 2 Rex-owned Session (no legacy axo-pty task in `core.registry`).
+    if core.registry.get(target).is_none()
+        && let Some(record) = core.catalog.record(target)
+    {
+        if record.status == axo_protocol::SessionStatus::Working
+            && delivery == PromptDelivery::Turn
+        {
+            return Err(refused(PromptError::Busy));
+        }
+        let admitted = lock(&core.provenance)
+            .admit_from(from, target, Instant::now())
+            .map_err(refused)?;
+        let sent = crate::rex::send_prompt_to_rex_block(core, target, text.as_str()).await;
+        if let Err(error) = sent {
+            if let Some(admitted) = admitted {
+                lock(&core.provenance).refund(admitted);
+            }
+            return Err(refused(PromptError::Unavailable(error.to_string())));
+        }
+        core.publish_rex_status(target, axo_protocol::SessionStatus::Working);
+        prompts::log_prompt(target, from, delivery, "delivered");
+        return Ok(PromptAccepted {
+            accepted: true,
+            queued: false,
+        });
+    }
     let handle = core
         .registry
         .get(target)
@@ -1014,6 +1112,23 @@ pub(crate) async fn prompt_from_client(
     delivery: PromptDelivery,
 ) -> io::Result<()> {
     prompts::check_prompt(&text, &attachments)?;
+    if core.registry.get(session_id).is_none() && core.catalog.contains(session_id) {
+        let _ = prompt(
+            core,
+            prompts::Outgoing {
+                session_id,
+                text,
+                delivery,
+                origin: Origin::Person,
+            },
+            Some(command_id),
+            attachments,
+            Duration::ZERO,
+        )
+        .await
+        .map_err(io::Error::from)?;
+        return Ok(());
+    }
     let handle = handle(core, session_id)?;
     handle
         .call(|session| Box::pin(async move { session.wake(None).await }))

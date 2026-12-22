@@ -18,14 +18,16 @@ pub enum AgentKind {
     Codex,
     OpenCode,
     ClaudeCode,
+    Agy,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 4] = [
+    pub const ALL: [AgentKind; 5] = [
         AgentKind::Pi,
         AgentKind::Codex,
         AgentKind::OpenCode,
         AgentKind::ClaudeCode,
+        AgentKind::Agy,
     ];
 
     /// For `skip_serializing_if`: Pi is what an unsaid agent means.
@@ -39,6 +41,7 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::OpenCode => "opencode",
             AgentKind::ClaudeCode => "claude-code",
+            AgentKind::Agy => "agy",
         }
     }
 
@@ -103,6 +106,21 @@ impl AgentKind {
                 slash_commands: false,
                 streaming: false,
             },
+            // Rex-native Antigravity CLI: hooks + transcript/ConversationService read, state-gated send.
+            AgentKind::Agy => Capabilities {
+                deliveries: Deliveries {
+                    steer: false,
+                    follow_up: true,
+                    interrupt: false,
+                },
+                stop: true,
+                resume_turn: false,
+                models: false,
+                thinking_levels: false,
+                images: false,
+                slash_commands: false,
+                streaming: false,
+            },
         }
     }
 }
@@ -121,7 +139,7 @@ impl fmt::Display for UnknownAgent {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "unknown agent {:?}: expected pi, codex, opencode or claude-code",
+            "unknown agent {:?}: expected pi, codex, opencode, claude-code or agy",
             self.0
         )
     }
@@ -194,7 +212,7 @@ mod tests {
     #[test]
     fn every_kind_is_named_as_atxf_names_it_and_parses_back() {
         let names: Vec<_> = AgentKind::ALL.iter().map(|kind| kind.as_str()).collect();
-        assert_eq!(names, ["pi", "codex", "opencode", "claude-code"]);
+        assert_eq!(names, ["pi", "codex", "opencode", "claude-code", "agy"]);
         for kind in AgentKind::ALL {
             assert_eq!(kind.as_str().parse::<AgentKind>(), Ok(kind));
             let json = serde_json::to_value(kind).unwrap();

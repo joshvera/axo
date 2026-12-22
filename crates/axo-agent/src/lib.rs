@@ -8,6 +8,8 @@
 
 pub mod activity;
 #[cfg(unix)]
+pub mod agy;
+#[cfg(unix)]
 pub mod catalog;
 #[cfg(unix)]
 mod channel;
@@ -27,6 +29,8 @@ mod command;
 pub mod discovery;
 #[cfg(unix)]
 mod history;
+#[cfg(unix)]
+pub mod hooks_install;
 #[cfg(unix)]
 mod lock;
 #[cfg(unix)]

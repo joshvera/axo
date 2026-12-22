@@ -113,6 +113,11 @@ fn produced_session_records_conform_to_the_schema() {
         layout: Some(Layout::single(ShellId::new(13).unwrap())),
         pi: None,
         agent: Default::default(),
+        attachment: None,
+        rex_block_id: None,
+        rex_session_id: None,
+        rex_session_label: None,
+        rex_window_id: None,
     };
     let value = serde_json::to_value(&session).unwrap();
     conforms_to("LocalSession", &value);

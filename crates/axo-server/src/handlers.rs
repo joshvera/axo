@@ -596,9 +596,48 @@ impl Extension for Sessions {
         add(
             handler,
             core,
+            method::SESSION_OPEN,
+            "expected {sessionId}",
+            |core, request: rpc::OpenSession| async move {
+                crate::rex::open_session_in_rex(&core, request.session_id)
+                    .await
+                    .map_err(|error| match error.kind() {
+                        io::ErrorKind::NotFound => RpcError {
+                            code: ErrorCode::ServerError(error_code::NOT_FOUND),
+                            message: error.to_string(),
+                            data: None,
+                        },
+                        _ => internal_rpc_error(error),
+                    })
+            },
+        );
+        add(
+            handler,
+            core,
+            method::SESSION_ADOPT,
+            "expected {agent, conversationId, folder, rexBlockId}",
+            |core, request: rpc::AdoptSession| async move {
+                let peer = axo_ipc::peer::current();
+                crate::rex::adopt_rex_block(&core, &peer, request).await
+            },
+        );
+        add(
+            handler,
+            core,
+            method::HOOK_EVENT,
+            "expected {harness, payload}",
+            |core, request: rpc::HookEvent| async move {
+                let peer = axo_ipc::peer::current();
+                crate::rex::handle_hook_event(&core, &peer, request).await
+            },
+        );
+        add(
+            handler,
+            core,
             method::SESSION_CLOSE,
             "expected {sessionId}",
             |core, request: rpc::SessionRef| async move {
+                crate::rex::close_session_rex_block(&core, request.session_id).await;
                 ops::close_session(&core, request.session_id)
                     .await
                     .map(|()| rpc::SessionClosed {
@@ -631,11 +670,15 @@ impl Extension for Sessions {
             method::SESSION_RENAME,
             "expected {sessionId, name}",
             |core, request: rpc::RenameSession| async move {
-                ops::rename(&core, request.session_id, request.name)
+                let id = request.session_id;
+                let name_for_rex = request.name.clone();
+                let record = ops::rename(&core, id, request.name)
                     .await
                     .map_err(|error| {
                         invalid_input_or_internal(error, Some("Session name is invalid"))
-                    })
+                    })?;
+                crate::rex::sync_session_rename_to_rex(&core, id, &name_for_rex).await;
+                Ok(record)
             },
         );
         add(

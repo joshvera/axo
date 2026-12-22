@@ -155,6 +155,7 @@ enum AxodMethods {
   static let configSet = AxodMethod<ConfigSetRequest, AxoConfigValue>(.configSet)
   static let sessionList = AxodMethod<NoParams, TerminalSessionListSnapshot>(.sessionList)
   static let sessionCreate = AxodMethod<SessionCreateRequest, TerminalSession>(.sessionCreate)
+  static let sessionOpen = AxodMethod<SessionReference, OpenTerminalSessionResult>(.sessionOpen, timeout: .seconds(15))
   static let crossHostSessionForkPlan = AxodMethod<CrossHostSessionForkPlanRequest, SessionForkPlan>(.sessionForkPlan, timeout: .seconds(40))
   static let crossHostSessionFork = AxodMethod<CrossHostSessionForkRequest, CreatedSession>(.sessionFork, timeout: .seconds(40))
   static let sessionClose = AxodMethod<CloseTerminalSessionRequest, ClosedTerminalSession>(.sessionClose)

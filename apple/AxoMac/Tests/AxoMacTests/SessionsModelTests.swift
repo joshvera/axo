@@ -40,6 +40,24 @@ final class SessionsModelTests: XCTestCase {
     XCTAssertFalse(applied, "a lagged stream asks for a resubscription")
   }
 
+  func testWindowLabelPrefersManualNameOverDefaultName() {
+    let sid = SessionID(rawValue: "5a42d9a4-92b0-4442-b397-881451703002")!
+    let renamed = TerminalSession(
+      id: sid,
+      folder: "/tmp",
+      shells: [],
+      name: "Session 2",
+      manualName: "vrai-coordinator")
+    XCTAssertEqual(SessionsModel.windowLabel(for: renamed), "vrai-coordinator")
+
+    let defaultNamed = TerminalSession(
+      id: sid,
+      folder: "/tmp",
+      shells: [],
+      name: "Session 2")
+    XCTAssertEqual(SessionsModel.windowLabel(for: defaultNamed), "Session 2")
+  }
+
   func testResynchronizingWithoutADaemonReportsWhy() async {
     let model = SessionsModel(client: nil, clientError: "no socket")
     do {

@@ -116,7 +116,9 @@ pub fn archive_session(database: &mut Connection, id: SessionId, reason: &str) -
         .map_err(io::Error::other)?;
     let changed = transaction
         .execute(
-            "UPDATE sessions SET state = 'archived', archived_at = ?1, termination_reason = ?2
+            "UPDATE sessions
+             SET state = 'archived', archived_at = ?1, termination_reason = ?2,
+                 rex_block_id = NULL, rex_window_id = NULL
              WHERE id = ?3 AND state = 'open'",
             params![archived_at, reason, id.to_string()],
         )
@@ -464,6 +466,14 @@ pub struct StoredSessionRow {
     pub agent: AgentKind,
     /// The agent's own name for the conversation, for agents other than Pi, once it has one.
     pub agent_conversation: Option<String>,
+    /// Live Rex block currently hosting this Session, when attached (RFD0102).
+    pub rex_block_id: Option<String>,
+    /// Rex session holding (or last holding) this Session's tab (RFD0102).
+    pub rex_session_id: Option<String>,
+    /// Human label of `rex_session_id` (RFD0102).
+    pub rex_session_label: Option<String>,
+    /// Live Rex window (tab) containing `rex_block_id`, when attached (RFD0102).
+    pub rex_window_id: Option<String>,
 }
 
 /// One cached query per Session: this runs for every listing and snapshot, under the catalog
@@ -472,7 +482,8 @@ pub fn open_session_row(database: &Connection, id: SessionId) -> io::Result<Stor
     let (row, stored_layout) = database
         .prepare_cached(
             "SELECT initial_pwd, name, manual_name, emoji, pi_session_file, pi_session_id,
-                    layout_json, last_message_at, created_at, agent, agent_conversation
+                    layout_json, last_message_at, created_at, agent, agent_conversation,
+                    rex_block_id, rex_session_id, rex_session_label, rex_window_id
              FROM sessions
              WHERE id = ?1 AND state = 'open'",
         )
@@ -491,6 +502,10 @@ pub fn open_session_row(database: &Connection, id: SessionId) -> io::Result<Stor
                         layout: None,
                         agent: stored_agent(row.get::<_, String>(9)?)?,
                         agent_conversation: row.get(10)?,
+                        rex_block_id: row.get(11)?,
+                        rex_session_id: row.get(12)?,
+                        rex_session_label: row.get(13)?,
+                        rex_window_id: row.get(14)?,
                     },
                     row.get::<_, Option<String>>(6)?,
                 ))
@@ -501,6 +516,212 @@ pub fn open_session_row(database: &Connection, id: SessionId) -> io::Result<Stor
         layout: stored_layout.and_then(|json| parse_stored_layout(id, &json)),
         ..row
     })
+}
+
+/// Live Rex attachment metadata persisted on a Session (RFD0102 Model 2).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RexAttachment {
+    pub block_id: Option<String>,
+    pub session_id: Option<String>,
+    pub session_label: Option<String>,
+    pub window_id: Option<String>,
+}
+
+/// Persists live Rex attachment metadata for an open Session. Clears any stale binding of the
+/// same `block_id` on another open Session first so the unique index invariant holds.
+pub fn set_session_rex_attachment(
+    database: &mut Connection,
+    id: SessionId,
+    attachment: &RexAttachment,
+) -> io::Result<()> {
+    let transaction = database.transaction().map_err(io::Error::other)?;
+    if let Some(block_id) = attachment.block_id.as_deref() {
+        transaction
+            .execute(
+                "UPDATE sessions SET rex_block_id = NULL, rex_window_id = NULL
+                 WHERE rex_block_id = ?1 AND id != ?2 AND state = 'open'",
+                params![block_id, id.to_string()],
+            )
+            .map_err(io::Error::other)?;
+    }
+    let changed = transaction
+        .execute(
+            "UPDATE sessions
+             SET rex_block_id = ?1,
+                 rex_session_id = COALESCE(?2, rex_session_id),
+                 rex_session_label = COALESCE(?3, rex_session_label),
+                 rex_window_id = ?4
+             WHERE id = ?5 AND state = 'open'",
+            params![
+                attachment.block_id.as_deref(),
+                attachment.session_id.as_deref(),
+                attachment.session_label.as_deref(),
+                attachment.window_id.as_deref(),
+                id.to_string(),
+            ],
+        )
+        .map_err(io::Error::other)?;
+    expect_one_row(changed, "session is not open")?;
+    transaction.commit().map_err(io::Error::other)
+}
+
+/// Transitions an open Session to `Detached` while keeping `rex_session_id` and
+/// `rex_session_label` so reopening returns it to the user's chosen Rex session.
+pub fn detach_session_rex_block(database: &Connection, id: SessionId) -> io::Result<bool> {
+    let changed = database
+        .execute(
+            "UPDATE sessions SET rex_block_id = NULL, rex_window_id = NULL
+             WHERE id = ?1 AND state = 'open' AND (rex_block_id IS NOT NULL OR rex_window_id IS NOT NULL)",
+            params![id.to_string()],
+        )
+        .map_err(io::Error::other)?;
+    Ok(changed == 1)
+}
+
+/// Updates the stored Rex session label for every open Session remembered in `rex_session_id`.
+pub fn update_rex_session_label(
+    database: &Connection,
+    rex_session_id: &str,
+    label: Option<&str>,
+) -> io::Result<usize> {
+    database
+        .execute(
+            "UPDATE sessions SET rex_session_label = ?1
+             WHERE rex_session_id = ?2 AND state = 'open'",
+            params![label, rex_session_id],
+        )
+        .map_err(io::Error::other)
+}
+
+/// Finds the open Session currently bound to `rex_block_id`, if any.
+pub fn find_open_session_by_rex_block(
+    database: &Connection,
+    rex_block_id: &str,
+) -> io::Result<Option<SessionId>> {
+    database
+        .query_row(
+            "SELECT id FROM sessions WHERE rex_block_id = ?1 AND state = 'open'",
+            params![rex_block_id],
+            |row| stored_session_id(row.get::<_, String>(0)?),
+        )
+        .optional()
+        .map_err(io::Error::other)
+}
+
+/// Finds the open Session for `(agent, conversation)`, if any.
+pub fn find_open_session_by_conversation(
+    database: &Connection,
+    agent: AgentKind,
+    conversation: &str,
+) -> io::Result<Option<SessionId>> {
+    database
+        .query_row(
+            "SELECT id FROM sessions
+             WHERE agent = ?1 AND agent_conversation = ?2 AND state = 'open'",
+            params![agent.as_str(), conversation],
+            |row| stored_session_id(row.get::<_, String>(0)?),
+        )
+        .optional()
+        .map_err(io::Error::other)
+}
+
+/// Parameters for idempotently registering or rebinding an open Session from a live Rex block
+/// (RFD0102 auto-adoption / `axo.session.adopt`).
+pub struct AdoptedSession<'a> {
+    pub agent: AgentKind,
+    pub conversation: &'a str,
+    pub folder: &'a Path,
+    pub name: &'a str,
+    pub manual_name: Option<&'a str>,
+    pub transcript: Option<&'a Path>,
+    pub attachment: &'a RexAttachment,
+}
+
+/// Idempotently upserts an open Session for `(agent, conversation)` and binds its live Rex
+/// attachment. Returns `(session_id, created)`.
+pub fn upsert_adopted_session(
+    database: &mut Connection,
+    adopted: &AdoptedSession<'_>,
+) -> io::Result<(SessionId, bool)> {
+    let transaction = database.transaction().map_err(io::Error::other)?;
+    let existing: Option<SessionId> = transaction
+        .query_row(
+            "SELECT id FROM sessions
+             WHERE agent = ?1 AND agent_conversation = ?2 AND state = 'open'",
+            params![adopted.agent.as_str(), adopted.conversation],
+            |row| stored_session_id(row.get::<_, String>(0)?),
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+
+    let (session_id, created) = if let Some(id) = existing {
+        if let Some(block_id) = adopted.attachment.block_id.as_deref() {
+            transaction
+                .execute(
+                    "UPDATE sessions SET rex_block_id = NULL, rex_window_id = NULL
+                     WHERE rex_block_id = ?1 AND id != ?2 AND state = 'open'",
+                    params![block_id, id.to_string()],
+                )
+                .map_err(io::Error::other)?;
+        }
+        transaction
+            .execute(
+                "UPDATE sessions
+                 SET rex_block_id = ?1,
+                     rex_session_id = COALESCE(?2, rex_session_id),
+                     rex_session_label = COALESCE(?3, rex_session_label),
+                     rex_window_id = ?4,
+                     pi_session_file = COALESCE(?5, pi_session_file)
+                 WHERE id = ?6 AND state = 'open'",
+                params![
+                    adopted.attachment.block_id.as_deref(),
+                    adopted.attachment.session_id.as_deref(),
+                    adopted.attachment.session_label.as_deref(),
+                    adopted.attachment.window_id.as_deref(),
+                    adopted.transcript.map(|p| p.to_string_lossy().into_owned()),
+                    id.to_string(),
+                ],
+            )
+            .map_err(io::Error::other)?;
+        (id, false)
+    } else {
+        let id = SessionId::new_v4()?;
+        if let Some(block_id) = adopted.attachment.block_id.as_deref() {
+            transaction
+                .execute(
+                    "UPDATE sessions SET rex_block_id = NULL, rex_window_id = NULL
+                     WHERE rex_block_id = ?1 AND state = 'open'",
+                    params![block_id],
+                )
+                .map_err(io::Error::other)?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO sessions (
+                    id, initial_pwd, state, created_at, name, manual_name,
+                    pi_session_file, agent, agent_conversation,
+                    rex_block_id, rex_session_id, rex_session_label, rex_window_id
+                 ) VALUES (?1, ?2, 'open', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    id.to_string(),
+                    adopted.folder.to_string_lossy(),
+                    unix_timestamp(),
+                    adopted.name,
+                    adopted.manual_name,
+                    adopted.transcript.map(|p| p.to_string_lossy().into_owned()),
+                    adopted.agent.as_str(),
+                    adopted.conversation,
+                    adopted.attachment.block_id.as_deref(),
+                    adopted.attachment.session_id.as_deref(),
+                    adopted.attachment.session_label.as_deref(),
+                    adopted.attachment.window_id.as_deref(),
+                ],
+            )
+            .map_err(io::Error::other)?;
+        (id, true)
+    };
+    transaction.commit().map_err(io::Error::other)?;
+    Ok((session_id, created))
 }
 
 /// The most archived Sessions `read_archived_sessions` returns.
@@ -848,5 +1069,81 @@ mod tests {
             open_session_agent(database, session).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn rex_attachment_and_idempotent_adoption_preserve_model_2_invariants() {
+        let database = &mut database();
+        let attachment = RexAttachment {
+            block_id: Some("block:1".into()),
+            session_id: Some("session:rex-1".into()),
+            session_label: Some("work".into()),
+            window_id: Some("window:1".into()),
+        };
+        let (id, created) = upsert_adopted_session(
+            database,
+            &AdoptedSession {
+                agent: AgentKind::ClaudeCode,
+                conversation: "conv-uuid-1",
+                folder: Path::new("/repo"),
+                name: "repo",
+                manual_name: None,
+                transcript: Some(Path::new("/tmp/conv-uuid-1.jsonl")),
+                attachment: &attachment,
+            },
+        )
+        .unwrap();
+        assert!(created);
+        assert_eq!(find_open_session_by_rex_block(database, "block:1").unwrap(), Some(id));
+        assert_eq!(
+            find_open_session_by_conversation(database, AgentKind::ClaudeCode, "conv-uuid-1")
+                .unwrap(),
+            Some(id)
+        );
+
+        // Concurrent/repeated adoption is idempotent and updates block binding without duplicating.
+        let rebound = RexAttachment {
+            block_id: Some("block:2".into()),
+            session_id: Some("session:rex-1".into()),
+            session_label: Some("work".into()),
+            window_id: Some("window:2".into()),
+        };
+        let (id2, created2) = upsert_adopted_session(
+            database,
+            &AdoptedSession {
+                agent: AgentKind::ClaudeCode,
+                conversation: "conv-uuid-1",
+                folder: Path::new("/repo"),
+                name: "repo",
+                manual_name: None,
+                transcript: None,
+                attachment: &rebound,
+            },
+        )
+        .unwrap();
+        assert_eq!(id, id2);
+        assert!(!created2);
+        assert_eq!(find_open_session_by_rex_block(database, "block:1").unwrap(), None);
+        assert_eq!(find_open_session_by_rex_block(database, "block:2").unwrap(), Some(id));
+
+        // Detaching clears block_id & window_id but remembers rex_session_id & label.
+        assert!(detach_session_rex_block(database, id).unwrap());
+        let row = open_session_row(database, id).unwrap();
+        assert_eq!(row.rex_block_id, None);
+        assert_eq!(row.rex_window_id, None);
+        assert_eq!(row.rex_session_id.as_deref(), Some("session:rex-1"));
+        assert_eq!(row.rex_session_label.as_deref(), Some("work"));
+
+        // Renaming Rex session updates remembered label.
+        assert_eq!(update_rex_session_label(database, "session:rex-1", Some("coding")).unwrap(), 1);
+        assert_eq!(
+            open_session_row(database, id).unwrap().rex_session_label.as_deref(),
+            Some("coding")
+        );
+
+        // Archiving clears live block binding.
+        set_session_rex_attachment(database, id, &rebound).unwrap();
+        archive_session(database, id, "user_archived").unwrap();
+        assert_eq!(find_open_session_by_rex_block(database, "block:2").unwrap(), None);
     }
 }

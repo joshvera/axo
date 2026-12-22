@@ -52,7 +52,12 @@ path = "tests/conformance/latency.rs"
 name = "conformance_inventory"
 path = "tests/conformance/inventory.rs"
 
+[[test]]
+name = "rex_model2_e2e"
+path = "tests/rex_model2_e2e.rs"
+
 [dependencies]
+axo-protocol.workspace = true
 axo-server.workspace = true
 axo-sudo.workspace = true
 clap.workspace = true

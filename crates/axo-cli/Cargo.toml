@@ -18,9 +18,7 @@ path = "tests/e2e.rs"
 
 [dependencies]
 axo-client.workspace = true
-axo-ipc.workspace = true
 axo-protocol.workspace = true
-axo-pty.workspace = true
 clap.workspace = true
 libc.workspace = true
 serde.workspace = true

@@ -90,7 +90,7 @@ export const sessionMetadataSchema = z.object({
   folderName: z.string().min(1).max(255).nullable(),
   hasAgent: z.boolean(),
   /** Actual adapter reported by the owning host; unknown on older metadata. */
-  agent: z.enum(["pi", "codex", "opencode", "claude-code"]).optional(),
+  agent: z.enum(["pi", "codex", "opencode", "claude-code", "agy"]).optional(),
   /** Unix seconds. */
   createdAt: unixSeconds.nullable(),
   /** Unix seconds of the latest completed user or assistant message. */

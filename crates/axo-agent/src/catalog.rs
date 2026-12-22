@@ -44,6 +44,9 @@ pub async fn models(home: &Path, agent: AgentKind) -> Result<Vec<PiModelInfo>, C
 }
 
 async fn read_models(binary: &Path, home: &Path, agent: AgentKind) -> io::Result<Vec<PiModelInfo>> {
+    if agent == AgentKind::Agy {
+        return Ok(Vec::new());
+    }
     let args: &[&str] = match agent {
         AgentKind::Pi => &["--no-extensions", "--list-models"],
         AgentKind::OpenCode => &["models"],
@@ -64,6 +67,7 @@ async fn read_models(binary: &Path, home: &Path, agent: AgentKind) -> io::Result
             "",
             "--disable-slash-commands",
         ],
+        AgentKind::Agy => unreachable!(),
     };
     let control_protocol = matches!(agent, AgentKind::Codex | AgentKind::ClaudeCode);
     let mut command = Command::new(binary);

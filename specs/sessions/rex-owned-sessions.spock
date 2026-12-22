@@ -1,0 +1,330 @@
+// RFD0102 (Rex-Owned Sessions, Model 2):
+// Models Model 2 lifecycle (Attached / Detached / Archived), axod restart survival,
+// fail-safe blocking approvals on axod disconnect, state-gated `rex send`,
+// idempotent concurrent hook adoption, archive closing the Rex block, and
+// RFD0073 Rex-PID caller verification.
+struct RexSession {
+    // 0 = open, 1 = archived
+    sessionState: Int,
+    // 0 = detached, 1 = attached
+    attachment: Int,
+    // 0 = no live block, 1 = initial block, 2 = reopened block
+    blockId: Int,
+    agentAlive: Bool,
+    axodUp: Bool,
+    harnessBusy: Bool,
+    approvalPending: Bool,
+    approvalFallbackLocal: Bool,
+    approvalAutoApproved: Bool,
+    writtenWhileBusy: Bool,
+    duplicateSessions: Bool,
+    forgedCallerAccepted: Bool,
+    killedByAxodRestart: Bool,
+}
+
+impl RexSession {
+    action init() -> RexSession {
+        RexSession {
+            sessionState: 0,
+            attachment: 1,
+            blockId: 1,
+            agentAlive: true,
+            axodUp: true,
+            harnessBusy: false,
+            approvalPending: false,
+            approvalFallbackLocal: false,
+            approvalAutoApproved: false,
+            writtenWhileBusy: false,
+            duplicateSessions: false,
+            forgedCallerAccepted: false,
+            killedByAxodRestart: false,
+        }
+    }
+
+    // axod crashes or restarts: Rex block and running agent survive; any pending
+    // blocking approval hook fails safe to the local Rex TUI prompt.
+    action axodRestart(self) -> RexSession {
+        require self.axodUp;
+        Self {
+            ..self,
+            axodUp: false,
+            approvalPending: false,
+            approvalFallbackLocal: self.approvalFallbackLocal || self.approvalPending,
+        }
+    }
+
+    // axod boots and reconciles attachment against live Rex blocks without killing anything.
+    action axodBootReconcile(self) -> RexSession {
+        require !self.axodUp;
+        Self {
+            ..self,
+            axodUp: true,
+            attachment: if self.blockId > 0 && self.sessionState == 0 { 1 } else { 0 },
+        }
+    }
+
+    // Closing the Rex tab detaches the Session but preserves its open conversation.
+    action closeRexTab(self) -> RexSession {
+        require self.blockId > 0;
+        Self {
+            ..self,
+            blockId: 0,
+            agentAlive: false,
+            attachment: if self.axodUp { 0 } else { self.attachment },
+            harnessBusy: false,
+            approvalPending: false,
+        }
+    }
+
+    // Reopening from Quick Open or sending a message from Web/iOS spawns a resuming block.
+    action reopenSession(self) -> RexSession {
+        require self.axodUp && self.sessionState == 0 && self.attachment == 0 && self.blockId == 0;
+        Self {
+            ..self,
+            blockId: 2,
+            agentAlive: true,
+            attachment: 1,
+        }
+    }
+
+    // Archiving an Attached Session closes its live Rex block and marks it archived.
+    action archiveSession(self) -> RexSession {
+        require self.axodUp && self.sessionState == 0;
+        Self {
+            ..self,
+            sessionState: 1,
+            attachment: 0,
+            blockId: 0,
+            agentAlive: false,
+            harnessBusy: false,
+            approvalPending: false,
+        }
+    }
+
+    // Harness begins and finishes turns natively inside Rex.
+    action startTurn(self) -> RexSession {
+        require self.agentAlive && !self.harnessBusy;
+        Self {
+            ..self,
+            harnessBusy: true,
+        }
+    }
+
+    action finishTurn(self) -> RexSession {
+        require self.agentAlive && self.harnessBusy && !self.approvalPending;
+        Self {
+            ..self,
+            harnessBusy: false,
+        }
+    }
+
+    // State-gated `rex send`: only writes when axod is up, block is live, and harness is idle.
+    action remoteSend(self) -> RexSession {
+        require self.axodUp && self.sessionState == 0 && self.attachment == 1
+            && self.blockId > 0 && self.agentAlive && !self.harnessBusy && !self.approvalPending;
+        Self {
+            ..self,
+            harnessBusy: true,
+        }
+    }
+
+    // Blocking approval hook (e.g. Claude PermissionRequest) waits for Person answer.
+    action requestApproval(self) -> RexSession {
+        require self.axodUp && self.agentAlive && self.harnessBusy && !self.approvalPending;
+        Self {
+            ..self,
+            approvalPending: true,
+        }
+    }
+
+    action personAnswersApproval(self) -> RexSession {
+        require self.axodUp && self.approvalPending;
+        Self {
+            ..self,
+            approvalPending: false,
+        }
+    }
+
+    // Concurrent hooks (SessionStart + PreToolUse) upsert idempotently.
+    action concurrentHookAdopt(self) -> RexSession {
+        require self.axodUp && self.sessionState == 0 && self.blockId > 0;
+        Self {
+            ..self,
+            attachment: 1,
+        }
+    }
+
+    // --- Unsafe negative-control transitions ---
+
+    action unsafeKillOnRestart(self) -> RexSession {
+        require self.axodUp && self.agentAlive;
+        Self {
+            ..self,
+            axodUp: false,
+            agentAlive: false,
+            blockId: 0,
+            killedByAxodRestart: true,
+        }
+    }
+
+    action unsafeAutoApproveOnDisconnect(self) -> RexSession {
+        require self.axodUp && self.approvalPending;
+        Self {
+            ..self,
+            axodUp: false,
+            approvalPending: false,
+            approvalAutoApproved: true,
+        }
+    }
+
+    action unsafeSendWhileBusy(self) -> RexSession {
+        require self.axodUp && self.agentAlive && self.harnessBusy;
+        Self {
+            ..self,
+            writtenWhileBusy: true,
+        }
+    }
+
+    action unsafeArchiveLeavesBlock(self) -> RexSession {
+        require self.axodUp && self.sessionState == 0 && self.blockId > 0;
+        Self {
+            ..self,
+            sessionState: 1,
+            attachment: 0,
+        }
+    }
+
+    action unsafeTrustEnvCaller(self) -> RexSession {
+        require self.axodUp && self.blockId > 0;
+        Self {
+            ..self,
+            forgedCallerAccepted: true,
+        }
+    }
+
+    action unsafeDuplicateAdopt(self) -> RexSession {
+        require self.axodUp && self.sessionState == 0 && self.blockId > 0;
+        Self {
+            ..self,
+            duplicateSessions: true,
+        }
+    }
+
+    // --- Composed step relations ---
+
+    action next(self) -> RexSession {
+        any {
+            self.axodRestart(),
+            self.axodBootReconcile(),
+            self.closeRexTab(),
+            self.reopenSession(),
+            self.archiveSession(),
+            self.startTurn(),
+            self.finishTurn(),
+            self.remoteSend(),
+            self.requestApproval(),
+            self.personAnswersApproval(),
+            self.concurrentHookAdopt(),
+        }
+    }
+
+    action nextKillOnRestart(self) -> RexSession {
+        any { self.next(), self.unsafeKillOnRestart() }
+    }
+
+    action nextAutoApprove(self) -> RexSession {
+        any { self.next(), self.unsafeAutoApproveOnDisconnect() }
+    }
+
+    action nextSendWhileBusy(self) -> RexSession {
+        any { self.next(), self.unsafeSendWhileBusy() }
+    }
+
+    action nextArchiveLeavesBlock(self) -> RexSession {
+        any { self.next(), self.unsafeArchiveLeavesBlock() }
+    }
+
+    action nextTrustEnvCaller(self) -> RexSession {
+        any { self.next(), self.unsafeTrustEnvCaller() }
+    }
+
+    action nextDuplicateAdopt(self) -> RexSession {
+        any { self.next(), self.unsafeDuplicateAdopt() }
+    }
+
+    // --- Safety invariants ---
+
+    fn restartNeverKillsAgent(self) -> Bool {
+        !self.killedByAxodRestart
+    }
+
+    fn disconnectNeverAutoApproves(self) -> Bool {
+        !self.approvalAutoApproved
+    }
+
+    fn remoteSendIsStateGated(self) -> Bool {
+        !self.writtenWhileBusy
+    }
+
+    fn archivedHasNoLiveBlock(self) -> Bool {
+        self.sessionState == 0 || (self.blockId == 0 && self.attachment == 0 && !self.agentAlive)
+    }
+
+    fn callerIdentityEnforced(self) -> Bool {
+        !self.forgedCallerAccepted
+    }
+
+    fn adoptionIsIdempotent(self) -> Bool {
+        !self.duplicateSessions
+    }
+}
+
+model rex_owned_sessions {
+    init = RexSession::init;
+    next = RexSession::next;
+    invariants = [
+        RexSession::restartNeverKillsAgent,
+        RexSession::disconnectNeverAutoApproves,
+        RexSession::remoteSendIsStateGated,
+        RexSession::archivedHasNoLiveBlock,
+        RexSession::callerIdentityEnforced,
+        RexSession::adoptionIsIdempotent,
+    ];
+    deadlock = false;
+}
+
+model restart_kills_agent_fails {
+    ..rex_owned_sessions;
+    next = RexSession::nextKillOnRestart;
+    expect = invariant;
+}
+
+model disconnect_auto_approves_fails {
+    ..rex_owned_sessions;
+    next = RexSession::nextAutoApprove;
+    expect = invariant;
+}
+
+model send_while_busy_fails {
+    ..rex_owned_sessions;
+    next = RexSession::nextSendWhileBusy;
+    expect = invariant;
+}
+
+model archive_leaves_live_block_fails {
+    ..rex_owned_sessions;
+    next = RexSession::nextArchiveLeavesBlock;
+    expect = invariant;
+}
+
+model forged_env_caller_accepted_fails {
+    ..rex_owned_sessions;
+    next = RexSession::nextTrustEnvCaller;
+    expect = invariant;
+}
+
+model duplicate_adoption_fails {
+    ..rex_owned_sessions;
+    next = RexSession::nextDuplicateAdopt;
+    expect = invariant;
+}

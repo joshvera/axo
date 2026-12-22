@@ -53,7 +53,7 @@ impl From<TranscriptError> for io::Error {
 
 fn converter(kind: AgentKind) -> Result<&'static dyn Converter, TranscriptError> {
     match kind {
-        AgentKind::Pi => Err(TranscriptError::NotConverted(kind)),
+        AgentKind::Pi | AgentKind::Agy => Err(TranscriptError::NotConverted(kind)),
         AgentKind::Codex => Ok(&CODEX),
         AgentKind::OpenCode => Ok(&OPENCODE),
         AgentKind::ClaudeCode => Ok(&CLAUDE_CODE),

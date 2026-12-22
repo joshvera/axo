@@ -251,10 +251,10 @@ struct QuickOpenView: View {
 
   @ViewBuilder private func contextMenu(for item: QuickOpenItem) -> some View {
     if case .session(let session) = item {
-      Button("Open in Ghostty") { choose(item) }
-      Button("Copy Attach Command") {
+      Button("Open in Rex") { choose(item) }
+      Button("Copy Open Command") {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("axo attach \(session.id.rawValue)", forType: .string)
+        NSPasteboard.general.setString("axo open \(session.id.rawValue)", forType: .string)
       }
     }
   }
@@ -287,6 +287,9 @@ private struct QuickOpenRow: View {
       }
       Spacer()
       if case .session(let session) = item {
+        if session.attachment == .detached {
+          Text("Detached").font(.caption2).foregroundStyle(.secondary)
+        }
         if asking {
           Image(systemName: "bell.badge.fill").foregroundStyle(.orange)
             .accessibilityLabel("Waiting for you")

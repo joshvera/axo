@@ -130,30 +130,42 @@ final class SessionsModel {
   /// Starts `axo` in the person's terminal, in their home folder, as every new Session from the
   /// app does. `name` goes to the CLI as one argument, never through a shell.
   func startSession(named name: String?) {
-    report(
-      TerminalLauncher.run(
-        Self.newSessionArguments(named: name),
-        in: FileManager.default.homeDirectoryForCurrentUser))
+    Task {
+      report(
+        await TerminalLauncher.run(
+          Self.newSessionArguments(named: name),
+          in: FileManager.default.homeDirectoryForCurrentUser,
+          windowLabel: name))
+    }
   }
 
   static func newSessionArguments(named name: String?) -> [String] {
     ["axo"] + (name.map { ["--name=\($0)"] } ?? [])
   }
 
-  /// Attaches the person's terminal to an open Session, without a question on this Mac
-  /// (RFD0100).
-  /// A terminal already attached to it comes forward instead (`TerminalFocus`).
+  static func windowLabel(for session: TerminalSession) -> String {
+    session.displayName
+  }
+
+  /// Opens `sessionID` in Rex via `axod` (`axo.session.open`, RFD0102): focuses the live Rex
+  /// block when attached, or spawns a resuming Rex block in the remembered Rex session when
+  /// detached, then activates Rex.
   func openInTerminal(_ sessionID: SessionID) {
     guard let session = catalog.session(for: sessionID) else { return }
     SpotlightSessions.shared.recordOpened(session)
+    guard let client else {
+      report(missingClient)
+      return
+    }
     Task {
-      if TerminalFocus.bringForward(await attachedTerminals(sessionID)) {
+      do {
+        let opened = try await client.openSession(sessionID)
+        catalog = catalog.upserting(opened.session)
+        await TerminalLauncher.activateInstalledRex()
         report(nil)
-        return
+      } catch {
+        report(error)
       }
-      report(
-        TerminalLauncher.run(
-          ["axo", "attach", sessionID.rawValue], in: URL(fileURLWithPath: session.folder)))
     }
   }
 

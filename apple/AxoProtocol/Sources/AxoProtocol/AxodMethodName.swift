@@ -13,6 +13,7 @@ public enum AxodMethodName: String, CaseIterable, Sendable {
   case configSet = "axo.config.set"
   case sessionList = "axo.session.list"
   case sessionCreate = "axo.session.create"
+  case sessionOpen = "axo.session.open"
   case sessionFork = "axo.session.fork"
   case sessionForkPlan = "axo.session.fork.plan"
   case sessionClose = "axo.session.close"

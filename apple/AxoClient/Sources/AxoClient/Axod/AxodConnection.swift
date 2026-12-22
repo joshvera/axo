@@ -215,6 +215,11 @@ public final class AxodConnection: Sendable {
     try await call(AxodMethods.sessionClose, CloseTerminalSessionRequest(sessionId: sessionID))
   }
 
+  /// Focuses the live Rex block for `sessionID`, or spawns a resuming Rex block if detached (RFD0102).
+  public func openSession(_ sessionID: SessionID) async throws -> OpenTerminalSessionResult {
+    try await call(AxodMethods.sessionOpen, SessionReference(sessionId: sessionID))
+  }
+
   /// The other Macs' Sessions, as this Mac follows them (RFD0024).
   public func listPeerSessions() async throws -> PeerSessionList {
     try await call(AxodMethods.peerSessionsList)

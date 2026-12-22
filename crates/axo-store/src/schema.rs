@@ -131,6 +131,7 @@ pub fn initialize_database(database: &mut Connection) -> rusqlite::Result<()> {
     }
     ensure_managed_agent_tables(&transaction)?;
     ensure_session_extension_tables(&transaction)?;
+    ensure_rex_session_indexes(&transaction)?;
     ensure_session_indexes(&transaction)?;
 
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -139,8 +140,9 @@ pub fn initialize_database(database: &mut Connection) -> rusqlite::Result<()> {
 
 /// The catalog's schema version (`PRAGMA user_version`).
 /// Version 9 keys Sessions by UUID; version 10 adds `agent_owners` and `submissions` (RFD0101);
-/// version 11 adds `session_metadata` and `session_idempotency` (`dev.leostera.mcp/sessions`).
-pub const SCHEMA_VERSION: i64 = 11;
+/// version 11 adds `session_metadata` and `session_idempotency` (`dev.leostera.mcp/sessions`);
+/// version 12 adds Rex Model 2 attachment metadata columns and indexes (RFD0102).
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// Managed-agents ledger tables (RFD0101). Created after any pre-v9 UUID rekey so their
 /// foreign keys always reference the UUID-keyed `sessions(id)` table.
@@ -210,6 +212,36 @@ fn ensure_session_extension_tables(transaction: &rusqlite::Transaction<'_>) -> r
     )
 }
 
+fn ensure_rex_session_indexes(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    let existing = transaction
+        .prepare("PRAGMA table_info(sessions)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (column, definition) in [
+        ("agent", "TEXT NOT NULL DEFAULT 'pi'"),
+        ("agent_conversation", "TEXT"),
+        ("rex_block_id", "TEXT"),
+        ("rex_session_id", "TEXT"),
+        ("rex_session_label", "TEXT"),
+        ("rex_window_id", "TEXT"),
+    ] {
+        if !existing.iter().any(|col| col == column) {
+            transaction.execute(
+                &format!("ALTER TABLE sessions ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    transaction.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS sessions_by_rex_block
+            ON sessions(rex_block_id)
+            WHERE rex_block_id IS NOT NULL AND state = 'open';
+         CREATE UNIQUE INDEX IF NOT EXISTS sessions_by_open_agent_conversation
+            ON sessions(agent, agent_conversation)
+            WHERE agent_conversation IS NOT NULL AND state = 'open';",
+    )
+}
+
 fn ensure_session_indexes(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     transaction.execute_batch(
         "CREATE INDEX IF NOT EXISTS shells_by_session_state ON shells(session_id, state, id);
@@ -247,7 +279,11 @@ pub fn create_tables(transaction: &rusqlite::Transaction<'_>) -> rusqlite::Resul
             pi_bridge_socket_path TEXT,
             emoji TEXT,
             agent TEXT NOT NULL DEFAULT 'pi',
-            agent_conversation TEXT
+            agent_conversation TEXT,
+            rex_block_id TEXT,
+            rex_session_id TEXT,
+            rex_session_label TEXT,
+            rex_window_id TEXT
         );
         CREATE TABLE IF NOT EXISTS shells (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

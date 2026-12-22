@@ -38,6 +38,9 @@ const MAX_ANCESTRY: usize = 64;
 /// The Session `peer` belongs to, if any.
 pub(crate) fn session_of(core: &Core, peer: &Peer) -> Option<SessionId> {
     let caller = caller_process(peer)?;
+    if let Some(session_id) = rex_block_ancestor(caller, &core.rex_blocks) {
+        return Some(session_id);
+    }
     let panes = local_panes(core);
     pane_ancestor(caller, &panes, ProcessIdentity::of(std::process::id())?)
 }
@@ -123,6 +126,106 @@ fn still_the_process(pid: u32, connected_at: SystemTime) -> Option<ProcessIdenti
     let process = ProcessIdentity::of(pid)?;
     let connected_at = connected_at.duration_since(UNIX_EPOCH).ok()?;
     (Duration::from_micros(process.started) <= connected_at).then_some(process)
+}
+
+/// Live Rex blocks bound to open Sessions, indexed by the block's root child PID (RFD0102).
+///
+/// Each entry stores the exact [`ProcessIdentity`] (`pid` + kernel start timestamp) so PID reuse
+/// can never impersonate a Session. Environment variables (`REX_BLOCK`, `AXO_SESSION_ID`) are
+/// never trusted as authority; a local caller belongs to a Session only if its kernel `ppid`
+/// chain passes through the live root process of that Session's Rex block.
+#[derive(Debug, Default)]
+pub(crate) struct RexBlocks {
+    by_pid: Mutex<HashMap<u32, RexBlockEntry>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RexBlockEntry {
+    root: ProcessIdentity,
+    block_id: String,
+    session_id: SessionId,
+}
+
+impl RexBlocks {
+    /// Registers (or updates) the live root process of `block_id` for `session_id`.
+    /// Replaces any prior binding for `block_id` or `session_id`.
+    pub(crate) fn register(
+        &self,
+        root: ProcessIdentity,
+        block_id: String,
+        session_id: SessionId,
+    ) {
+        let mut map = self.lock();
+        map.retain(|_, entry| entry.block_id != block_id && entry.session_id != session_id);
+        map.insert(
+            root.pid,
+            RexBlockEntry {
+                root,
+                block_id,
+                session_id,
+            },
+        );
+    }
+
+    pub(crate) fn unregister_block(&self, block_id: &str) {
+        self.lock().retain(|_, entry| entry.block_id != block_id);
+    }
+
+    pub(crate) fn unregister_session(&self, session_id: SessionId) {
+        self.lock().retain(|_, entry| entry.session_id != session_id);
+    }
+
+    pub(crate) fn session_for_identity(&self, identity: ProcessIdentity) -> Option<SessionId> {
+        self.lock()
+            .get(&identity.pid)
+            .filter(|entry| entry.root == identity)
+            .map(|entry| entry.session_id)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, RexBlockEntry>> {
+        self.by_pid
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Returns `true` iff `caller` is `block_root` or descends from `block_root` in the kernel
+/// process tree (matching exact `ProcessIdentity` to prevent PID-reuse forgery).
+pub(crate) fn descends_from(caller: ProcessIdentity, block_root: ProcessIdentity) -> bool {
+    let mut process = caller;
+    for _ in 0..MAX_ANCESTRY {
+        if process == block_root {
+            return true;
+        }
+        let Some(parent) = process.parent() else {
+            return false;
+        };
+        if parent.pid <= 1 || parent.pid == process.pid {
+            return false;
+        }
+        process = parent;
+    }
+    false
+}
+
+/// The Session of the nearest registered Rex block root process that `caller` is or descends
+/// from.
+pub(crate) fn rex_block_ancestor(
+    caller: ProcessIdentity,
+    blocks: &RexBlocks,
+) -> Option<SessionId> {
+    let mut process = caller;
+    for _ in 0..MAX_ANCESTRY {
+        if let Some(session_id) = blocks.session_for_identity(process) {
+            return Some(session_id);
+        }
+        let parent = process.parent()?;
+        if parent.pid <= 1 || parent.pid == process.pid {
+            return None;
+        }
+        process = parent;
+    }
+    None
 }
 
 /// The agents' servers axod started for Sessions, by the pid of the process axod spawned.
@@ -331,5 +434,44 @@ mod tests {
         );
         assert_eq!(local_principal(&Peer::default(), None), Principal::LocalUser);
         assert_eq!(local_principal(&Peer::Relay, None), Principal::LocalUser);
+    }
+
+    #[test]
+    fn rex_block_ancestor_authenticates_descendants_and_rejects_siblings_and_reused_pids() {
+        let (mut block_a, tool_a) = pane_with_a_tool();
+        let (mut block_b, tool_b) = pane_with_a_tool();
+        let (session_a, session_b) = (SessionId::from_u128(10), SessionId::from_u128(20));
+
+        let blocks = RexBlocks::default();
+        let root_a = identity(&block_a);
+        blocks.register(root_a, "block:a".into(), session_a);
+
+        // Descendant of block A is authenticated as session A; block A itself is too.
+        assert_eq!(rex_block_ancestor(tool_a, &blocks), Some(session_a));
+        assert_eq!(rex_block_ancestor(root_a, &blocks), Some(session_a));
+        assert!(descends_from(tool_a, root_a));
+
+        // Sibling block B (even if it were to forge AXO_SESSION_ID/REX_BLOCK in env) is rejected.
+        assert_eq!(rex_block_ancestor(tool_b, &blocks), None);
+        assert!(!descends_from(tool_b, root_a));
+
+        // PID reuse (different start timestamp) is rejected.
+        let reused_root = ProcessIdentity {
+            started: root_a.started + 1,
+            ..root_a
+        };
+        assert!(!descends_from(tool_a, reused_root));
+        blocks.register(reused_root, "block:b".into(), session_b);
+        assert_eq!(rex_block_ancestor(tool_a, &blocks), None);
+
+        // Unregistering clears ownership.
+        blocks.register(root_a, "block:a".into(), session_a);
+        blocks.unregister_block("block:a");
+        assert_eq!(rex_block_ancestor(tool_a, &blocks), None);
+
+        block_a.kill().unwrap();
+        block_a.wait().unwrap();
+        block_b.kill().unwrap();
+        block_b.wait().unwrap();
     }
 }

@@ -1,5 +1,22 @@
 import Foundation
 
+public enum AttachmentState: String, Decodable, Equatable, Sendable {
+  case attached
+  case detached
+}
+
+public struct OpenTerminalSessionResult: Decodable, Equatable, Sendable {
+  public let session: TerminalSession
+  public let rexBlockId: String
+  public let spawned: Bool
+
+  public init(session: TerminalSession, rexBlockId: String, spawned: Bool) {
+    self.session = session
+    self.rexBlockId = rexBlockId
+    self.spawned = spawned
+  }
+}
+
 public enum TerminalSessionStatus: String, Decodable, Equatable, Sendable {
   case starting
   case ready
@@ -34,6 +51,12 @@ public struct TerminalSession: Decodable, Equatable, Identifiable, Sendable {
   public let folder: String
   public let shells: [TerminalShell]
   public let layout: SessionLayout?
+  /// Model 2 Rex attachment state (RFD0102).
+  public let attachment: AttachmentState?
+  public let rexBlockId: String?
+  public let rexSessionId: String?
+  public let rexSessionLabel: String?
+  public let rexWindowId: String?
 
   public var displayName: String { manualName ?? name ?? "Session" }
   /// The folder's last component, as the account sees it.
@@ -51,7 +74,12 @@ public struct TerminalSession: Decodable, Equatable, Identifiable, Sendable {
     emoji: String? = nil,
     lastMessageAt: Int64? = nil,
     createdAt: Int64? = nil,
-    status: TerminalSessionStatus? = nil
+    status: TerminalSessionStatus? = nil,
+    attachment: AttachmentState? = nil,
+    rexBlockId: String? = nil,
+    rexSessionId: String? = nil,
+    rexSessionLabel: String? = nil,
+    rexWindowId: String? = nil
   ) {
     self.id = id
     self.piSessionFile = piSessionFile
@@ -65,6 +93,11 @@ public struct TerminalSession: Decodable, Equatable, Identifiable, Sendable {
     self.folder = folder
     self.shells = shells
     self.layout = layout
+    self.attachment = attachment
+    self.rexBlockId = rexBlockId
+    self.rexSessionId = rexSessionId
+    self.rexSessionLabel = rexSessionLabel
+    self.rexWindowId = rexWindowId
   }
 }
 

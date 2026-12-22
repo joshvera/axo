@@ -85,6 +85,8 @@ export const sessionSnapshotSchema = z.object({
   /** Unix seconds when the Session was created. */
   createdAt: z.number().int().nonnegative().optional(),
   pi: piRuntimeSchema.optional(),
+  /** Model 2 Rex attachment state (RFD0102). */
+  attachment: z.enum(["attached", "detached"]).optional(),
 }).strict();
 export type SessionSnapshot = z.infer<typeof sessionSnapshotSchema>;
 
@@ -185,7 +187,7 @@ export const hostSessionsPublishSchema = z.object({
 });
 const emptyParamsSchema = z.object({}).strict();
 const subscriptionIdSchema = z.object({ subscriptionId: z.uuid() }).strict();
-export const agentKindSchema = z.enum(["pi", "codex", "opencode", "claude-code"]);
+export const agentKindSchema = z.enum(["pi", "codex", "opencode", "claude-code", "agy"]);
 export type AgentKind = z.infer<typeof agentKindSchema>;
 
 export const creationNameSchema = z.string().min(1).max(80)
@@ -201,7 +203,7 @@ const forkSnapshotSchema = sessionTargetSchema.extend({
 }).strict();
 const shellTargetSchema = sessionTargetSchema.extend({ shellId: shellIdSchema }).strict();
 
-export const availableAgentsSchema = z.object({ agents: z.array(z.enum(["pi", "codex", "opencode", "claude-code"])).max(4) }).strict();
+export const availableAgentsSchema = z.object({ agents: z.array(z.enum(["pi", "codex", "opencode", "claude-code", "agy"])).max(5) }).strict();
 
 export const hostV1Methods = {
   "axo.remote.agents.list": targetSchema,

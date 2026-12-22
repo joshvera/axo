@@ -149,13 +149,54 @@ fn command() -> Command {
         root = insert(root, op.path, leaf);
     }
     root = root.subcommand(
+        Command::new("codex")
+            .about("Pre-register this Rex block for Codex and exec `codex` directly (prompt-0 adoption)")
+            .trailing_var_arg(true)
+            .arg(Arg::new("args").num_args(0..).allow_hyphen_values(true)),
+    );
+    root = root.subcommand(
+        Command::new("open")
+            .about("Focus a Session's live Rex block, or spawn one resuming its conversation")
+            .arg(Arg::new("session").required(true).value_name("SESSION")),
+    );
+    root = root.subcommand(
+        Command::new("adopt")
+            .about("Register or rebind a harness conversation running in the current Rex block")
+            .arg(
+                Arg::new("agent")
+                    .long("agent")
+                    .required(true)
+                    .value_name("AGENT")
+                    .help("Agent kind: claude-code, agy, pi, or codex"),
+            )
+            .arg(
+                Arg::new("conversation")
+                    .long("conversation")
+                    .required(true)
+                    .value_name("ID")
+                    .help("Harness conversation ID or transcript path"),
+            )
+            .arg(
+                Arg::new("block")
+                    .long("block")
+                    .value_name("REX_BLOCK")
+                    .help("Rex block ID (defaults to $REX_BLOCK)"),
+            )
+            .arg(
+                Arg::new("folder")
+                    .long("folder")
+                    .value_name("PATH")
+                    .help("Working folder (defaults to current directory)"),
+            ),
+    );
+    root = root.subcommand(
         Command::new("attach")
-            .about("Attach this terminal to an existing open Session; Ctrl-] then d detaches")
+            .about("Focus or open an existing open Session in Rex (alias for `axo open`)")
             .arg(Arg::new("session").value_name("SESSION")),
     );
     root = root.subcommand(
         Command::new("resume")
-            .about("Attach to the latest open Session created in this folder; never creates one"),
+            .about("Open the latest open Session created in this folder in Rex; never creates one"),
     );
     root = insert(
         root,
@@ -168,7 +209,7 @@ fn command() -> Command {
         root,
         &["daemon", "restart"],
         Command::new("restart")
-            .about("Restart the registered macOS LaunchAgent; terminals restart"),
+            .about("Restart the registered macOS LaunchAgent; Rex tabs and running agents survive"),
     );
     root = insert(
         root,
@@ -514,6 +555,106 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|e| Failure::transport(e.to_string()))?;
+    if path == ["codex"] {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let folder = std::env::current_dir()?;
+            let extra_args: Vec<String> = leaf
+                .get_many::<String>("args")
+                .map(|vals| vals.cloned().collect())
+                .unwrap_or_default();
+            if let Ok(block) = std::env::var("REX_BLOCK")
+                && !block.is_empty()
+            {
+                let conv = axo_protocol::new_uuid_v4()
+                    .map_err(|e| Failure::transport(e.to_string()))?;
+                let _ = runtime.block_on(bounded(Duration::from_secs(2), async {
+                    let mut client = transport::Client::connect(&socket).await?;
+                    let _ = client.negotiate().await?;
+                    client
+                        .call(
+                            method::SESSION_ADOPT,
+                            json!({
+                                "agent": "codex",
+                                "conversationId": conv,
+                                "folder": folder,
+                                "rexBlockId": block,
+                            }),
+                        )
+                        .await
+                }));
+            }
+            let err = std::process::Command::new("codex").args(&extra_args).exec();
+            return Err(Failure::transport(format!("could not exec codex: {err}")));
+        }
+    }
+    if path == ["open"] {
+        let session = sid(leaf.get_one::<String>("session").expect("required"))?;
+        let timeout = Duration::from_millis(
+            matches
+                .get_one::<u64>("timeout-ms")
+                .copied()
+                .unwrap_or(15_000),
+        );
+        let value = runtime.block_on(bounded(timeout, async {
+            let mut client = transport::Client::connect(&socket).await?;
+            let _ = client.negotiate().await?;
+            client
+                .call(method::SESSION_OPEN, json!({ "sessionId": session }))
+                .await
+        }))?;
+        if matches.get_flag("json") {
+            return output(&value, true);
+        }
+        let block = value["rexBlockId"].as_str().unwrap_or("");
+        let spawned = value["spawned"].as_bool().unwrap_or(false);
+        println!(
+            "{} Rex block {block} for Session {session}",
+            if spawned { "Opened" } else { "Focused" }
+        );
+        return Ok(());
+    }
+    if path == ["adopt"] {
+        let agent = leaf.get_one::<String>("agent").expect("required").clone();
+        let conversation = leaf
+            .get_one::<String>("conversation")
+            .expect("required")
+            .clone();
+        let block = leaf
+            .get_one::<String>("block")
+            .cloned()
+            .or_else(|| std::env::var("REX_BLOCK").ok().filter(|s| !s.is_empty()))
+            .ok_or_else(|| {
+                Failure::input("missing --block and $REX_BLOCK is not set in this shell")
+            })?;
+        let folder = leaf
+            .get_one::<String>("folder")
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        let timeout = Duration::from_millis(
+            matches
+                .get_one::<u64>("timeout-ms")
+                .copied()
+                .unwrap_or(10_000),
+        );
+        let value = runtime.block_on(bounded(timeout, async {
+            let mut client = transport::Client::connect(&socket).await?;
+            let _ = client.negotiate().await?;
+            client
+                .call(
+                    method::SESSION_ADOPT,
+                    json!({
+                        "agent": agent,
+                        "conversationId": conversation,
+                        "folder": folder,
+                        "rexBlockId": block,
+                    }),
+                )
+                .await
+        }))?;
+        return output(&value, matches.get_flag("json"));
+    }
     if path.is_empty() || path == ["attach"] || path == ["resume"] || path == ["session", "import"]
     {
         return runtime.block_on(interactive::run(matches, &socket));
@@ -526,7 +667,7 @@ fn run(matches: &ArgMatches) -> Result<(), Failure> {
         }
         confirm(
             matches,
-            "Restart registered axod: terminal processes restart; Pi conversations recover",
+            "Restart registered axod: Rex tabs and running agents stay alive",
         )?;
         let timeout = Duration::from_millis(
             matches
