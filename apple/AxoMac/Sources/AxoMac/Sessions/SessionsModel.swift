@@ -130,10 +130,13 @@ final class SessionsModel {
   /// Starts `axo` in the person's terminal, in their home folder, as every new Session from the
   /// app does. `name` goes to the CLI as one argument, never through a shell.
   func startSession(named name: String?) {
-    report(
-      TerminalLauncher.run(
-        Self.newSessionArguments(named: name),
-        in: FileManager.default.homeDirectoryForCurrentUser))
+    Task {
+      report(
+        await TerminalLauncher.run(
+          Self.newSessionArguments(named: name),
+          in: FileManager.default.homeDirectoryForCurrentUser,
+          windowLabel: name))
+    }
   }
 
   static func newSessionArguments(named name: String?) -> [String] {
@@ -147,13 +150,15 @@ final class SessionsModel {
     guard let session = catalog.session(for: sessionID) else { return }
     SpotlightSessions.shared.recordOpened(session)
     Task {
-      if TerminalFocus.bringForward(await attachedTerminals(sessionID)) {
+      if await TerminalFocus.bringForward(await attachedTerminals(sessionID)) {
         report(nil)
         return
       }
       report(
-        TerminalLauncher.run(
-          ["axo", "attach", sessionID.rawValue], in: URL(fileURLWithPath: session.folder)))
+        await TerminalLauncher.run(
+          ["axo", "attach", sessionID.rawValue],
+          in: URL(fileURLWithPath: session.folder),
+          windowLabel: session.name))
     }
   }
 
